@@ -26,9 +26,13 @@ function writeFileAtomicDurable(filePath, content, mode = 0o600) {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   let fd;
   try {
-    fs.writeFileSync(tmp, content, { mode });
-    fd = fs.openSync(tmp, 'r');
-    fs.fsyncSync(fd);
+    fd = fs.openSync(tmp, 'w', mode);
+    fs.writeFileSync(fd, content);
+    try {
+      fs.fsyncSync(fd);
+    } catch (err) {
+      if (!['EPERM', 'EINVAL', 'EROFS'].includes(err?.code)) throw err;
+    }
     fs.closeSync(fd);
     fd = undefined;
     fs.renameSync(tmp, filePath);

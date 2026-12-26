@@ -28,8 +28,10 @@ const {
   deliverToAgySession,
   findAncestorAgyProcess,
   isCurrentReceiverLock,
+  pinSessionBinding,
   releaseReceiverLock,
   resolveSessionRoute,
+  unpinSessionBinding,
 } = require('./session-route');
 
 const MAX_CHUNK_LIMIT = 2000;
@@ -1217,6 +1219,55 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     };
   }
 
+  function bindSession({ conversationId, note } = {}) {
+    let targetId = String(conversationId || '').trim();
+    if (!targetId) {
+      const envId = String(config.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+      if (envId) {
+        targetId = envId;
+      } else {
+        try {
+          const latest = JSON.parse(
+            fs.readFileSync(path.join(config.paths.sessionsDir, 'latest.json'), 'utf8'),
+          );
+          if (latest?.conversationId) targetId = String(latest.conversationId).trim();
+        } catch {}
+      }
+    }
+    if (!targetId) {
+      throw new Error(
+        'No conversation_id provided and none discovered from ANTIGRAVITY_CONVERSATION_ID or recent hook. Pass conversation_id explicitly.',
+      );
+    }
+    const pinned = pinSessionBinding(config.paths, targetId, {
+      source: 'mcp_bind_session',
+      note: note || '',
+    });
+    writeHealthSnapshot();
+    void drainPendingQueue();
+    const route = (deps.resolveSessionRoute || resolveSessionRoute)(config, ownerAgy);
+    return {
+      bound: true,
+      instance: config.paths.instance,
+      conversationId: pinned.conversationId,
+      pinnedAt: pinned.pinnedAt,
+      routeReady: route.ready,
+      routeReason: route.reason || null,
+      bindingMode: route.bindingMode || null,
+    };
+  }
+
+  function unbindSession({ clear = false } = {}) {
+    const res = unpinSessionBinding(config.paths, { source: 'mcp_unbind_session', clear });
+    writeHealthSnapshot();
+    return {
+      bound: false,
+      instance: config.paths.instance,
+      unbound: Boolean(res.unbound),
+      cleared: Boolean(res.cleared),
+    };
+  }
+
   function getStatus() {
     const route = (deps.resolveSessionRoute || resolveSessionRoute)(config, ownerAgy);
     const access = loadAccessState(config.paths.accessPath);
@@ -1233,9 +1284,12 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
       sessionRoute: {
         ready: route.ready,
         reason: route.reason || null,
+        bindingMode: route.bindingMode || null,
+        pinnedConversationId: route.pinnedConversationId || null,
         conversationId: route.conversationId || null,
         conversationSource: route.conversationSource || null,
         ownerAgyPid: route.ownerAgyPid || null,
+        agentapiBin: route.agentapiBin || null,
       },
       accessSummary: {
         dmPolicy: access.dmPolicy,
@@ -1249,6 +1303,7 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
   }
 
   return {
+    bindSession,
     createDiscordThread,
     downloadMessageAttachments,
     drainPendingQueue,
@@ -1261,6 +1316,7 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     shutdown,
     start,
     tryConnectGateway,
+    unbindSession,
   };
 }
 

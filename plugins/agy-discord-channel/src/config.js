@@ -122,6 +122,7 @@ function loadConfig(inputEnv = process.env) {
     messageContentIntent: parseBool(env.DISCORD_MESSAGE_CONTENT_INTENT, true),
     loginDisabled: parseBool(env.DISCORD_CHANNEL_DISABLE_LOGIN, false),
     staticAccess: env.DISCORD_ACCESS_MODE === 'static',
+    requirePinnedSession: parseBool(env.AGY_DISCORD_REQUIRE_PIN, false),
     drainIntervalMs: parseInteger(env.AGY_DISCORD_DRAIN_INTERVAL_MS, 1000),
     envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3000),
     restTimeoutMs: Math.max(5000, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45000)),

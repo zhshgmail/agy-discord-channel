@@ -32,9 +32,14 @@ const {
   deliverToAgySession,
   discoverConversationFromProcFd,
   isCurrentReceiverLock,
+  parseWindowsBatchWrapper,
+  pinSessionBinding,
+  readPinnedSessionBinding,
   recordHookSessionBind,
   releaseReceiverLock,
+  resolveDefaultAgentapiBin,
   resolveSessionRoute,
+  unpinSessionBinding,
 } = require('../plugins/agy-discord-channel/src/session-route');
 const {
   assertSendableFile,
@@ -62,7 +67,9 @@ test('paths & config: loads .env and saves keys with mode 0600', () => {
     saveEnvKey(paths.envFile, 'DISCORD_BOT_TOKEN', 'MTIzTestToken9999');
     saveEnvKey(paths.envFile, 'DISCORD_BOT_USER_ID', '999000111222333444');
     const stat = fs.statSync(paths.envFile);
-    assert.equal(stat.mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(stat.mode & 0o777, 0o600);
+    }
 
     const cfg = loadConfig({ HOME: dir, DISCORD_STATE_DIR: paths.stateDir });
     assert.equal(cfg.tokenConfigured, true);
@@ -268,9 +275,17 @@ test('session-route: discovers conversationId from simulated /proc fd + hook and
     const lockTarget = path.join(dir, 'presence', `${convB}.lock`);
     fs.mkdirSync(path.dirname(lockTarget), { recursive: true });
     fs.writeFileSync(lockTarget, '');
-    fs.symlinkSync(lockTarget, path.join(fakeProc, String(fakePid), 'fd', '28'));
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(lockTarget, path.join(fakeProc, String(fakePid), 'fd', '28'));
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+    }
 
-    assert.equal(discoverConversationFromProcFd(fakePid, fakeProc), convB);
+    if (symlinkCreated) {
+      assert.equal(discoverConversationFromProcFd(fakePid, fakeProc), convB);
+    }
 
     recordHookSessionBind(
       paths,
@@ -282,6 +297,13 @@ test('session-route: discovers conversationId from simulated /proc fd + hook and
       },
       fakeProc,
     );
+    if (!symlinkCreated) {
+      // Simulate hook fired from fakePid when Windows blocks symlink creation without Dev Mode
+      fs.copyFileSync(
+        path.join(paths.sessionsDir, 'latest.json'),
+        path.join(paths.sessionsDir, `agy-${fakePid}.json`),
+      );
+    }
 
     const cfg = loadConfig({
       HOME: dir,
@@ -297,9 +319,10 @@ test('session-route: discovers conversationId from simulated /proc fd + hook and
       { pid: fakePid, startTicks: '987654321' },
       fakeProc,
     );
+    const expectedConv = symlinkCreated ? convB : convA;
     assert.equal(route.ready, true);
-    assert.equal(route.conversationId, convB);
-    assert.equal(route.conversationSource, 'proc_presence_fd');
+    assert.equal(route.conversationId, expectedConv);
+    assert.equal(route.conversationSource, symlinkCreated ? 'proc_presence_fd' : 'session_hook');
 
     let capturedCall = null;
     const res = await deliverToAgySession(route, 'Discord: blue', '<channel>hi</channel>', {
@@ -308,18 +331,18 @@ test('session-route: discovers conversationId from simulated /proc fd + hook and
         cb(
           null,
           JSON.stringify({
-            response: { sendMessage: { recipientId: convB, content: '<channel>hi</channel>' } },
+            response: { sendMessage: { recipientId: expectedConv, content: '<channel>hi</channel>' } },
           }),
           '',
         );
       },
     });
-    assert.equal(res.recipientId, convB);
+    assert.equal(res.recipientId, expectedConv);
     assert.deepEqual(capturedCall.args.slice(0, 4), [
       'agentapi',
       'send-message',
       '--title=Discord: blue',
-      convB,
+      expectedConv,
     ]);
     assert.equal(capturedCall.env.ANTIGRAVITY_CSRF_TOKEN, 'csrf-secret');
 
@@ -1118,6 +1141,241 @@ test('attachments: download_attachment preserves filenames, retries transient er
     await svc.shutdown();
   } finally {
     if (cdnServer) cdnServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('session-route (Windows): unwraps agentapi.bat to native .exe and passes multiline Unicode via execFile without shell', async () => {
+  const { dir } = makeTempState();
+  try {
+    const geminiHome = path.join(dir, '.gemini');
+    const binDir = path.join(geminiHome, 'antigravity', 'bin');
+    const exeDir = path.join(dir, 'AppData', 'Local', 'Programs', 'antigravity', 'resources', 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(exeDir, { recursive: true });
+
+    const fakeExe = path.join(exeDir, 'language_server.exe');
+    fs.writeFileSync(fakeExe, 'MZ-fake-pe');
+    const fakeBat = path.join(binDir, 'agentapi.bat');
+    fs.writeFileSync(fakeBat, `@echo off\r\n"${fakeExe}" agentapi %*\r\n`, 'utf8');
+
+    const unwrapped = parseWindowsBatchWrapper(fakeBat);
+    assert.ok(unwrapped);
+    assert.equal(unwrapped.bin, fakeExe);
+    assert.deepEqual(unwrapped.subcommandPrefix, ['agentapi']);
+    assert.equal(unwrapped.isBatch, false);
+
+    const discovered = resolveDefaultAgentapiBin({ HOME: dir, GEMINI_HOME: geminiHome }, 'win32');
+    assert.equal(discovered.bin, fakeExe);
+    assert.deepEqual(discovered.subcommandPrefix, ['agentapi']);
+    assert.equal(discovered.isBatch, false);
+
+    const convId = '12345678-1234-4234-8234-1234567890ab';
+    const multilinePayload = '<channel source="discord">中文测试 & | ^ %PATH% > out\nLine 2 "quoted"</channel>';
+    let captured = null;
+    await deliverToAgySession(
+      {
+        ready: true,
+        conversationId: convId,
+        lsAddress: '127.0.0.1:50051',
+        csrfToken: 'win-csrf',
+        agentapiBin: discovered.bin,
+        agentapiPrefix: discovered.subcommandPrefix,
+        agentapiIsBatch: discovered.isBatch,
+      },
+      'Discord: win-test',
+      multilinePayload,
+      {
+        execFile: (bin, args, opts, cb) => {
+          captured = { bin, args, env: opts.env };
+          cb(null, JSON.stringify({ response: { sendMessage: { recipientId: convId } } }), '');
+        },
+      },
+    );
+
+    assert.equal(captured.bin, fakeExe);
+    assert.deepEqual(captured.args, [
+      'agentapi',
+      'send-message',
+      '--title=Discord: win-test',
+      convId,
+      multilinePayload,
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('session-route (App mode): pinned 1-Bot=1-Main-Session resists tab hijacking and tracks rotated LS credentials', () => {
+  const { dir, paths } = makeTempState();
+  try {
+    const convMain = '11111111-1111-4111-8111-111111111111';
+    const convOtherTab = '22222222-2222-4222-8222-222222222222';
+    const convRebound = '33333333-3333-4333-8333-333333333333';
+
+    // Require-pin mode blocks delivery until explicitly pinned
+    const strictCfg = loadConfig({
+      HOME: dir,
+      DISCORD_STATE_DIR: paths.stateDir,
+      AGY_DISCORD_REQUIRE_PIN: '1',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41001',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-v1',
+    });
+    const blocked = resolveSessionRoute(strictCfg, null, path.join(dir, 'no-proc'));
+    assert.equal(blocked.ready, false);
+    assert.equal(blocked.reason, 'waiting_for_session_pin');
+
+    // Main tab binds LS creds v1 and pins itself as the single main brain
+    recordHookSessionBind(
+      paths,
+      { conversationId: convMain, hookEventName: 'SessionStart' },
+      {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41001',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-v1',
+      },
+      path.join(dir, 'no-proc'),
+    );
+    pinSessionBinding(paths, convMain, { source: 'test', note: 'main-brain' });
+
+    // An unrelated App tab opens later after an App restart (rotated LS port & CSRF)
+    recordHookSessionBind(
+      paths,
+      { conversationId: convOtherTab, hookEventName: 'SessionStart' },
+      {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42002',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-v2',
+      },
+      path.join(dir, 'no-proc'),
+    );
+
+    const appCfg = loadConfig({ HOME: dir, DISCORD_STATE_DIR: paths.stateDir });
+    const pinnedRoute = resolveSessionRoute(appCfg, null, path.join(dir, 'no-proc'));
+    assert.equal(pinnedRoute.ready, true);
+    assert.equal(pinnedRoute.conversationId, convMain, 'Unrelated App tab must NOT hijack pinned bot session');
+    assert.equal(pinnedRoute.bindingMode, 'pinned_session');
+    assert.equal(pinnedRoute.lsAddress, '127.0.0.1:42002', 'Must pick up rotated LS credentials');
+    assert.equal(pinnedRoute.csrfToken, 'csrf-v2');
+
+    // Explicit unbind pauses inbound push cleanly
+    unpinSessionBinding(paths, { source: 'test' });
+    assert.equal(readPinnedSessionBinding(paths).unbound, true);
+    const pausedRoute = resolveSessionRoute(appCfg, null, path.join(dir, 'no-proc'));
+    assert.equal(pausedRoute.ready, false);
+    assert.equal(pausedRoute.reason, 'session_unbound');
+    assert.equal(pausedRoute.bindingMode, 'pinned_unbound');
+
+    // Rebinding switches the single main brain to a new conversation cleanly
+    pinSessionBinding(paths, convRebound, { source: 'test' });
+    const reboundRoute = resolveSessionRoute(appCfg, null, path.join(dir, 'no-proc'));
+    assert.equal(reboundRoute.ready, true);
+    assert.equal(reboundRoute.conversationId, convRebound);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP tools + hook: discord_bind_session / discord_unbind_session and PreInvocation suppresses echo on non-pinned App tabs', async () => {
+  const { dir, paths } = makeTempState();
+  try {
+    const convMain = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const convOther = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const noProc = path.join(dir, 'no-proc');
+
+    recordHookSessionBind(
+      paths,
+      { conversationId: convMain, hookEventName: 'SessionStart' },
+      {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:43003',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-v3',
+      },
+      noProc,
+    );
+
+    const cfg = loadConfig({
+      HOME: dir,
+      DISCORD_STATE_DIR: paths.stateDir,
+      DISCORD_CHANNEL_DISABLE_LOGIN: '1',
+    });
+    const service = createDiscordService({
+      initialConfig: cfg,
+      logger: () => {},
+      deps: { ownerAgy: null },
+    });
+
+    const out = [];
+    await handleJsonRpcMessage(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'tools/call',
+        params: {
+          name: 'discord_bind_session',
+          arguments: { conversation_id: convMain, note: 'primary-app-session' },
+        },
+      },
+      (m) => out.push(m),
+    );
+    const bindPayload = JSON.parse(out[0].result.content[0].text);
+    assert.equal(bindPayload.bound, true);
+    assert.equal(bindPayload.conversationId, convMain);
+    assert.equal(bindPayload.bindingMode, 'pinned_session');
+
+    // PreInvocation on a NON-pinned App tab must NOT echo Discord banners or bind-hook prompts
+    const transcript = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcript,
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        content:
+          '<SYSTEM_MESSAGE>\n<channel source="discord" chat_id="9001" channel_name="dev" message_id="m-pin-1" user="alice" is_bot="false">\nhello main brain\n</channel>\n</SYSTEM_MESSAGE>',
+      })}\n`,
+    );
+
+    const otherTabHook = buildHookResponse(
+      { conversationId: convOther, hookEventName: 'PreInvocation', transcriptPath: transcript },
+      { HOME: dir, DISCORD_STATE_DIR: paths.stateDir },
+      '/opt/plugin',
+    );
+    assert.deepEqual(otherTabHook, {}, 'Non-pinned App tab must not receive Discord banner or bind prompt');
+
+    // PreInvocation on the PINNED main tab receives the Discord banner cleanly
+    const mainTabHook = buildHookResponse(
+      { conversationId: convMain, hookEventName: 'PreInvocation', transcriptPath: transcript },
+      {
+        HOME: dir,
+        DISCORD_STATE_DIR: paths.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:43003',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-v3',
+      },
+      '/opt/plugin',
+    );
+    assert.equal(mainTabHook.injectSteps.length, 1);
+    assert.match(mainTabHook.injectSteps[0].systemMessage.metadata.user_markdown, /hello main brain/);
+
+    // Unbind via MCP tool
+    await handleJsonRpcMessage(
+      service,
+      {
+        jsonrpc: '2.0',
+        id: 31,
+        method: 'tools/call',
+        params: { name: 'discord_unbind_session', arguments: {} },
+      },
+      (m) => out.push(m),
+    );
+    const unbindPayload = JSON.parse(out[1].result.content[0].text);
+    assert.equal(unbindPayload.bound, false);
+    assert.equal(unbindPayload.unbound, true);
+
+    const status = service.getStatus();
+    assert.equal(status.sessionRoute.ready, false);
+    assert.equal(status.sessionRoute.reason, 'session_unbound');
+
+    await service.shutdown();
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

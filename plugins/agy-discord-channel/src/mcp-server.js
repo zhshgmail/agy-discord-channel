@@ -156,10 +156,42 @@ function toolDefinitions() {
     {
       name: 'discord_status',
       description:
-        'Inspect the Discord bot gateway status, active AGY conversation binding, inbound queue depth, and access policy summary for this session.',
+        'Inspect the Discord bot gateway status, active Antigravity conversation binding, inbound queue depth, and access policy summary for this session.',
       inputSchema: {
         type: 'object',
         properties: {},
+      },
+    },
+    {
+      name: 'discord_bind_session',
+      description:
+        'Pin this Discord bot instance (1 Bot = 1 Main Agent brain across all DMs, channels, and threads) to a specific Antigravity conversation ID so other App tabs or subagents cannot hijack inbound messages. Omit conversation_id to bind the current active conversation.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          conversation_id: {
+            type: 'string',
+            description: 'Optional Antigravity conversation UUID to bind (defaults to current conversation).',
+          },
+          note: {
+            type: 'string',
+            description: 'Optional human-readable label for this main session binding.',
+          },
+        },
+      },
+    },
+    {
+      name: 'discord_unbind_session',
+      description:
+        'Pause/unbind inbound Discord push delivery for this bot instance without disconnecting the gateway or dropping queued messages. Pass clear=true to remove the pin record completely.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          clear: {
+            type: 'boolean',
+            description: 'When true, deletes pinned.json instead of writing an explicit unbound pause state.',
+          },
+        },
       },
     },
   ];
@@ -236,6 +268,21 @@ async function executeTool(service, name, rawArgs = {}) {
       const status = service.getStatus();
       return {
         content: [{ type: 'text', text: JSON.stringify(status, null, 2) }],
+      };
+    }
+    case 'discord_bind_session': {
+      const res = service.bindSession({
+        conversationId: args.conversation_id || args.conversationId,
+        note: args.note,
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+      };
+    }
+    case 'discord_unbind_session': {
+      const res = service.unbindSession({ clear: Boolean(args.clear) });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
       };
     }
     default:

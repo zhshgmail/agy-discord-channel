@@ -10,7 +10,12 @@ const {
 } = require('./access');
 const { loadConfig, saveEnvKey } = require('./config');
 const { readQueueStatus } = require('./queue');
-const { recordHookSessionBind } = require('./session-route');
+const {
+  pinSessionBinding,
+  readPinnedSessionBinding,
+  recordHookSessionBind,
+  unpinSessionBinding,
+} = require('./session-route');
 
 function maskToken(token) {
   if (!token) return '(not set)';
@@ -132,7 +137,14 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
   const injectSteps = [];
 
   const eventName = String(payload?.hookEventName || '');
-  if (eventName === 'PreInvocation' && payload?.transcriptPath) {
+  const hookConvId = String(payload?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  const pinned = readPinnedSessionBinding(config.paths);
+  const isPinnedMismatch =
+    !bindRes.record?.agyPid &&
+    pinned &&
+    (pinned.unbound === true || (pinned.conversationId && hookConvId && pinned.conversationId !== hookConvId));
+
+  if (eventName === 'PreInvocation' && payload?.transcriptPath && !isPinnedMismatch) {
     const banners = extractNewDiscordBanners(payload.transcriptPath, config.paths.tuiEchoStatePath);
     if (banners.length > 0) {
       injectSteps.push({
@@ -149,14 +161,18 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
   if (
     (eventName === 'SessionStart' || eventName === 'PreInvocation') &&
     bindRes.recorded &&
+    !isPinnedMismatch &&
     (!bindRes.record?.lsAddress || !bindRes.record?.csrfToken)
   ) {
-    const bindHelper = path.join(pluginRoot, 'bin', 'agy-discord');
+    const bindCmd =
+      process.platform === 'win32'
+        ? `node "${path.join(pluginRoot, 'runtime', 'cli.cjs')}" bind-hook`
+        : `${path.join(pluginRoot, 'bin', 'agy-discord')} bind-hook </dev/null`;
     injectSteps.push({
       systemMessage: {
         systemMessage:
-          `[agy-discord-channel] Language Server credentials are not bound yet for this agy session ` +
-          `(inbound Discord push delivery is waiting). Run \`${bindHelper} bind-hook </dev/null\` ` +
+          `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session ` +
+          `(inbound Discord push delivery is waiting). Run \`${bindCmd}\` ` +
           `once via \`run_command\` in this turn to bind LS credentials.`,
       },
     });
@@ -482,6 +498,8 @@ function printHelp() {
       '  access set <key> <value>',
       '  import-access --from <access.json> [--bot-id <id>] [--role-id <id>]',
       '                                             Import team allowlist & channels from Claude/Codex access.json',
+      '  bind-session [<conversation_id>]           Pin this bot instance (1 Bot = 1 Main Session) to a conversation UUID',
+      '  unbind-session [--clear]                   Pause/unpin inbound Discord delivery for this bot instance',
       '  bind-hook                                  Internal SessionStart/PreInvocation hook handler',
       '',
       'Environment:',
@@ -517,6 +535,18 @@ function main(argv = process.argv.slice(2)) {
   }
   if (cmd === 'import-access') {
     handleImportAccess(config, argv.slice(1));
+    return;
+  }
+  if (cmd === 'bind-session') {
+    const convId = argv[1] || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+    const pinned = pinSessionBinding(config.paths, convId, { source: 'cli_bind_session' });
+    process.stdout.write(`${JSON.stringify(pinned, null, 2)}\n`);
+    return;
+  }
+  if (cmd === 'unbind-session') {
+    const clear = argv.includes('--clear');
+    const res = unpinSessionBinding(config.paths, { source: 'cli_unbind_session', clear });
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return;
   }
   throw new Error(`Unknown command: ${cmd}. Run \`agy-discord --help\`.`);

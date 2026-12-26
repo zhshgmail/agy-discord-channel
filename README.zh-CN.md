@@ -6,7 +6,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D22.15.0-brightgreen.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-面向 **Google Antigravity CLI (`agy`)** 的会话绑定式 Discord 机器人通道插件，将 Claude Code Discord 插件与 [`zhshgmail/codex-discord-channel`](https://github.com/zhshgmail/codex-discord-channel) 中成熟的 **“1 个本地终端会话 = 1 个 Discord 机器人”** 多智能体协作体验原生带入 Antigravity。
+面向 **Google Antigravity CLI (`agy`) 与 Antigravity 桌面端 App（Windows / macOS / Linux）** 的会话绑定式 Discord 机器人通道插件，将 Claude Code Discord 插件与 [`zhshgmail/codex-discord-channel`](https://github.com/zhshgmail/codex-discord-channel) 中成熟的 **“1 个 Bot = 1 个主 Agent 会话（跨频道/跨 Thread 共享同一大脑）”** 多智能体协作体验原生带入 Antigravity。
 
 ---
 
@@ -101,6 +101,19 @@ alias agy-bot='~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord-inst
 
 > **手动启动提示：** 如果直接使用 `agy --dangerously-skip-permissions` 启动而未经过 `agy-discord-instance`，当 `discord_status` 显示 `sessionRoute.reason === "waiting_for_ls_credentials"` 时，只需让 Agent 通过 `run_command` 执行一次 `~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord bind-hook </dev/null` 即可完成实时入站推送绑定。
 
+### 5. 在 Antigravity 桌面端 App（含原生 Windows）中使用
+
+插件的 `mcp_config.json` 与 `hooks.json` 已统一通过 `node ./runtime/mcp-server.cjs` 与 `node ./runtime/cli.cjs` 跨平台启动（Windows 下无 Bash 依赖；`agentapi.bat` 会自动解包并直接通过 `execFile` 调用原生 `language_server.exe`，杜绝 `cmd.exe` 对多行中文与代码块的转义破坏）。
+
+针对桌面端 App 同时存在多个对话标签页的场景，插件严格保持 **“1 个 Bot = 1 个主会话大脑”** 哲学（所有 DM、频道、子 Thread 全部汇聚进同一个已固定主会话，跨 Thread 上下文完整打通），并通过显式会话固定防止其他标签页或 Subagent 劫持：
+
+1. 将 `plugins/agy-discord-channel` 放入 `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel`，并在 PowerShell 中写入 Token 与代理：
+   ```powershell
+   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy "http://proxy.example.com:8080"
+   ```
+2. 在希望作为该 Bot 主大脑的 Antigravity App 会话中调用 `discord_bind_session`（写入 `sessions/pinned.json`）。之后其他无关标签页与 Subagent 既不会劫持入站消息，也不会收到 Discord 横幅提示；App 重启后新的 Language Server 端口与 CSRF 凭据会自动在 `sessions/ls-credentials.json` 刷新而不会覆盖绑定关系。
+3. 需要临时暂停入站推送时调用 `discord_unbind_session`（队列消息不丢）；需要切换主会话时，在新对话中调用 `discord_bind_session` 即可无缝切换。设置 `AGY_DISCORD_REQUIRE_PIN=1` 可强制要求显式固定后才允许 App 模式推送。
+
 ---
 
 ## 附件上传与下载使用说明
@@ -153,6 +166,8 @@ alias agy-bot='~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord-inst
 | `edit_message` | `chat_id`, `message_id`, `text` | 编辑本机器人自己已发出的消息（适合长耗时编译/评测的进度刷新）。 |
 | `create_thread` | `chat_id`, `name`, `message_id?` | 在白名单频道中创建新讨论串，或挂载在指定 `message_id` 下创建子 Thread。 |
 | `discord_status` | *(无)* | 查看当前网关连接状态、内存/缓存指标、已绑定的 `conversationId`、入站队列深度与访问策略摘要。 |
+| `discord_bind_session` | `conversation_id?`, `note?` | 将当前 Bot 实例（1 Bot = 1 主会话）固定绑定到当前或指定的 Antigravity 会话 UUID，防止桌面端 App 其他标签页或 Subagent 劫持入站消息。 |
+| `discord_unbind_session` | `clear?` | 暂停/解绑当前 Bot 实例的入站推送（不断开网关、不丢失队列消息）。 |
 
 ---
 

@@ -23,8 +23,13 @@ assert.equal(SERVER_VERSION, pkg.version, 'SERVER_VERSION must match package.jso
 
 assert.equal(
   mcpConfig.mcpServers?.discord?.command,
-  './bin/agy-discord-mcp',
-  'mcp_config.json must point to ./bin/agy-discord-mcp',
+  'node',
+  'mcp_config.json must launch cross-platform node runtime',
+);
+assert.deepEqual(
+  mcpConfig.mcpServers?.discord?.args,
+  ['./runtime/mcp-server.cjs'],
+  'mcp_config.json must point to ./runtime/mcp-server.cjs',
 );
 assert.ok(
   Array.isArray(hooksConfig['discord-session-bind']?.SessionStart),
@@ -47,7 +52,9 @@ for (const relExec of [
 ]) {
   const full = path.join(pluginRoot, relExec);
   assert.ok(fs.existsSync(full), `missing executable ${relExec}`);
-  assert.notEqual(fs.statSync(full).mode & 0o111, 0, `${relExec} must be executable`);
+  if (process.platform !== 'win32') {
+    assert.notEqual(fs.statSync(full).mode & 0o111, 0, `${relExec} must be executable`);
+  }
 }
 
 for (const relDoc of ['README.md', 'README.zh-CN.md', 'AGENT_GUIDE.md']) {
@@ -93,6 +100,8 @@ for (const expected of [
   'download_attachment',
   'create_thread',
   'discord_status',
+  'discord_bind_session',
+  'discord_unbind_session',
 ]) {
   assert.ok(tools.includes(expected), `missing MCP tool: ${expected}`);
 }

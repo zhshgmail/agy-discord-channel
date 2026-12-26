@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "discord": {
-      "command": "./bin/agy-discord-mcp"
+      "command": "node",
+      "args": ["./runtime/mcp-server.cjs"]
     }
   }
 }
