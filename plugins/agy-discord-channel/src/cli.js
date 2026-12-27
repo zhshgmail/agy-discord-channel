@@ -407,12 +407,55 @@ function handleConfigureCommand(config, subArgs) {
     return;
   }
 
+  if (first === 'proxy') {
+    const target = String(positional[1] || flags.proxy || '').trim();
+    if (!target) {
+      throw new Error('Usage: agy-discord configure proxy <URL|system|direct|clear>');
+    }
+    const lower = target.toLowerCase();
+    if (lower === 'clear') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', '');
+      process.stdout.write(`Cleared DISCORD_PROXY_URL / DISCORD_PROXY_MODE in ${config.paths.envFile}.\n`);
+      return;
+    }
+    if (lower === 'system' || lower === 'auto') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'system');
+      process.stdout.write(`Set DISCORD_PROXY_MODE=system in ${config.paths.envFile} (auto-tracks Windows system proxy).\n`);
+      return;
+    }
+    if (lower === 'direct' || lower === 'none') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'direct');
+      process.stdout.write(`Set DISCORD_PROXY_MODE=direct in ${config.paths.envFile}.\n`);
+      return;
+    }
+    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', target);
+    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'static');
+    process.stdout.write(`Set DISCORD_PROXY_URL=${target} (static) in ${config.paths.envFile}.\n`);
+    return;
+  }
+
   saveEnvKey(config.paths.envFile, 'DISCORD_BOT_TOKEN', first.trim());
   if (flags.botId) {
     saveEnvKey(config.paths.envFile, 'DISCORD_BOT_USER_ID', flags.botId.trim());
   }
   if (flags.proxy) {
-    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', flags.proxy.trim());
+    const p = flags.proxy.trim();
+    const pl = p.toLowerCase();
+    if (pl === 'system' || pl === 'auto') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'system');
+    } else if (pl === 'direct' || pl === 'none') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'direct');
+    } else if (pl === 'clear') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', '');
+    } else {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', p);
+    }
   }
   const updated = loadConfig();
   process.stdout.write(
@@ -484,8 +527,9 @@ function printHelp() {
       '',
       'Commands:',
       '  status | doctor                            Show bot, session binding, queue, and access status',
-      '  configure [<bot_token>|clear] [--bot-id X] [--proxy URL]',
+      '  configure [<bot_token>|clear] [--bot-id X] [--proxy URL|system|direct|clear]',
       '                                             Save or clear DISCORD_BOT_TOKEN in state .env',
+      '  configure proxy <URL|system|direct|clear>  Switch static proxy, Windows dynamic system proxy, or direct mode',
       '  access [status]                            Show access policy',
       '  access pair <code>                         Approve a 6-char DM pairing code',
       '  access deny <code>                         Reject a pending pairing code',

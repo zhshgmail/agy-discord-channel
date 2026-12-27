@@ -54,6 +54,12 @@ const {
   buildHookResponse,
   extractNewDiscordBanners,
 } = require('../plugins/agy-discord-channel/src/cli');
+const {
+  parseWindowsProxyServer,
+  parseWindowsRegQueryOutput,
+  readWindowsSystemProxy,
+  resolveEffectiveProxy,
+} = require('../plugins/agy-discord-channel/src/network-env');
 
 function makeTempState() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-discord-test-'));
@@ -693,7 +699,11 @@ test('codex-hardened safeguards: ANSI escape sanitization, stale backlog archiva
     }
 
     const svc = createDiscordService({
-      initialConfig: loadConfig({ HOME: dir, DISCORD_STATE_DIR: paths.stateDir }),
+      initialConfig: loadConfig({
+        HOME: dir,
+        DISCORD_STATE_DIR: paths.stateDir,
+        DISCORD_PROXY_MODE: 'direct',
+      }),
       logger: () => {},
       deps: {
         ownerAgy: null,
@@ -831,6 +841,7 @@ test('attachments: 2-step Cloud Attachments upload (58KB .md + retry + file-only
     const cfg = loadConfig({
       HOME: dir,
       DISCORD_STATE_DIR: paths.stateDir,
+      DISCORD_PROXY_MODE: 'direct',
       DISCORD_REST_TIMEOUT_MS: '45000',
       DISCORD_TRANSFER_TIMEOUT_MS: '15000',
     });
@@ -1058,7 +1069,11 @@ test('attachments: download_attachment preserves filenames, retries transient er
     }
 
     const svc = createDiscordService({
-      initialConfig: loadConfig({ HOME: dir, DISCORD_STATE_DIR: paths.stateDir }),
+      initialConfig: loadConfig({
+        HOME: dir,
+        DISCORD_STATE_DIR: paths.stateDir,
+        DISCORD_PROXY_MODE: 'direct',
+      }),
       logger: () => {},
       deps: {
         ownerAgy: null,
@@ -1375,6 +1390,205 @@ test('MCP tools + hook: discord_bind_session / discord_unbind_session and PreInv
     assert.equal(status.sessionRoute.reason, 'session_unbound');
 
     await service.shutdown();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('network-env (Windows): parses Registry ProxyEnable/ProxyServer formats and leaves Linux/WSL static behavior untouched', async () => {
+  assert.equal(parseWindowsProxyServer('proxyca.huawei.com:8080'), 'http://proxyca.huawei.com:8080');
+  assert.equal(parseWindowsProxyServer('http://127.0.0.1:7890'), 'http://127.0.0.1:7890');
+  assert.equal(
+    parseWindowsProxyServer('http=10.0.0.1:8080;https=10.0.0.2:8443;ftp=10.0.0.3:21'),
+    'http://10.0.0.2:8443',
+  );
+  assert.equal(parseWindowsProxyServer(''), '');
+
+  const regEnabled = parseWindowsRegQueryOutput(
+    [
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '    ProxyEnable    REG_DWORD    0x1',
+      '    ProxyServer    REG_SZ    proxyca.huawei.com:8080',
+      '    AutoConfigURL    REG_SZ    ',
+    ].join('\r\n'),
+  );
+  assert.equal(regEnabled.enabled, true);
+  assert.equal(regEnabled.proxyUrl, 'http://proxyca.huawei.com:8080');
+
+  const regDisabled = parseWindowsRegQueryOutput(
+    [
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+      '    ProxyEnable    REG_DWORD    0x0',
+      '    ProxyServer    REG_SZ    proxyca.huawei.com:8080',
+    ].join('\r\n'),
+  );
+  assert.equal(regDisabled.enabled, false);
+  assert.equal(regDisabled.proxyUrl, '');
+
+  // Linux/WSL path must NEVER shell out to reg.exe and preserves static proxy semantics
+  let regCalledOnLinux = false;
+  const linuxRes = await resolveEffectiveProxy(
+    { proxyMode: 'static', proxyUrl: 'http://corp-proxy:8080' },
+    {
+      platform: 'linux',
+      execFile: () => {
+        regCalledOnLinux = true;
+      },
+    },
+  );
+  assert.equal(regCalledOnLinux, false);
+  assert.equal(linuxRes.proxyUrl, 'http://corp-proxy:8080');
+  assert.equal(linuxRes.source, 'static_env');
+  assert.equal(linuxRes.dynamic, false);
+
+  // Windows readWindowsSystemProxy handles transient reg.exe error gracefully without flapping
+  const errRes = await readWindowsSystemProxy({
+    platform: 'win32',
+    execFile: (_bin, _args, _opts, cb) => cb(new Error('reg query busy')),
+  });
+  assert.equal(errRes.proxyUrl, null);
+  assert.match(errRes.error, /reg query busy/);
+});
+
+test('gateway (Windows): hot-reconnects in-place on VPN/system proxy toggle, sleep/hibernate resume, and disconnect watchdog', async () => {
+  const { dir, paths } = makeTempState();
+  try {
+    saveEnvKey(paths.envFile, 'DISCORD_BOT_TOKEN', 'fake-token');
+    saveEnvKey(paths.envFile, 'DISCORD_PROXY_MODE', 'system');
+
+    let fakeNow = 1_700_000_000_000;
+    let currentSysProxy = {
+      mode: 'system',
+      proxyUrl: 'http://proxyca.huawei.com:8080',
+      source: 'windows_system_proxy',
+      dynamic: true,
+      error: null,
+    };
+
+    const configuredProxies = [];
+    const createdClients = [];
+    let destroyCount = 0;
+
+    class HotReconnectClient {
+      constructor() {
+        this.handlers = {};
+        this.user = { id: 'bot-win', tag: 'Agy01#7462' };
+        createdClients.push(this);
+      }
+      on(ev, fn) {
+        this.handlers[ev] = fn;
+      }
+      emit(ev, ...args) {
+        if (this.handlers[ev]) this.handlers[ev](...args);
+      }
+      async login() {
+        if (this.handlers.ready) this.handlers.ready(this);
+        return 'ok';
+      }
+      async destroy() {
+        destroyCount += 1;
+      }
+    }
+
+    const cfg = loadConfig({
+      HOME: dir,
+      DISCORD_STATE_DIR: paths.stateDir,
+      AGY_DISCORD_SLEEP_JUMP_MS: '30000',
+    });
+
+    const svc = createDiscordService({
+      initialConfig: cfg,
+      logger: () => {},
+      deps: {
+        ownerAgy: null,
+        now: () => fakeNow,
+        resolveEffectiveProxy: async () => ({ ...currentSysProxy }),
+        configureNetwork: (_cfg, _log, opts) => {
+          configuredProxies.push(opts.effectiveProxyUrl);
+          return { close: async () => {} };
+        },
+        discord: {
+          Client: HotReconnectClient,
+          Events: { ClientReady: 'ready', MessageCreate: 'messageCreate' },
+          GatewayIntentBits: { DirectMessages: 1, Guilds: 2, GuildMessages: 4, MessageContent: 8 },
+          Partials: { Channel: 1 },
+        },
+        resolveSessionRoute: () => ({
+          ready: true,
+          bindingMode: 'pinned_session',
+          conversationId: '29266ea8-74f3-4657-91a6-a9ebad03a612',
+        }),
+      },
+    });
+
+    // 1. Startup on company LAN / VPN with Windows system proxy
+    await svc.tryConnectGateway({ reason: 'startup' });
+    assert.deepEqual(configuredProxies, ['http://proxyca.huawei.com:8080']);
+    assert.equal(svc.getStatus().network.activeProxySource, 'windows_system_proxy');
+    assert.equal(svc.getStatus().network.reconnectCount, 0);
+
+    // 2. Normal 5s tick with unchanged proxy -> noop
+    fakeNow += 5000;
+    const noopRes = await svc.checkNetworkAndHealth();
+    assert.equal(noopRes.action, 'noop');
+    assert.equal(createdClients.length, 1);
+
+    // 3. Disconnect VPN / switch to home direct Wi-Fi (ProxyEnable=0) -> hot-reconnect to direct!
+    currentSysProxy = {
+      mode: 'system',
+      proxyUrl: '',
+      source: 'windows_system_direct',
+      dynamic: true,
+      error: null,
+    };
+    fakeNow += 5000;
+    const directRes = await svc.checkNetworkAndHealth();
+    assert.equal(directRes.action, 'reconnected');
+    assert.equal(directRes.reason, 'proxy_changed');
+    assert.equal(destroyCount, 1);
+    assert.deepEqual(configuredProxies, ['http://proxyca.huawei.com:8080', '']);
+    assert.equal(svc.getStatus().network.activeProxyUrl, '');
+    assert.equal(svc.getStatus().network.activeProxySource, 'windows_system_direct');
+    assert.equal(svc.getStatus().network.reconnectCount, 1);
+
+    // 4. Turn VPN back on -> hot-reconnect back to proxy!
+    currentSysProxy = {
+      mode: 'system',
+      proxyUrl: 'http://proxyca.huawei.com:8080',
+      source: 'windows_system_proxy',
+      dynamic: true,
+      error: null,
+    };
+    fakeNow += 5000;
+    const vpnRes = await svc.checkNetworkAndHealth();
+    assert.equal(vpnRes.action, 'reconnected');
+    assert.equal(vpnRes.reason, 'proxy_changed');
+    assert.equal(destroyCount, 2);
+    assert.equal(svc.getStatus().network.activeProxyUrl, 'http://proxyca.huawei.com:8080');
+    assert.equal(svc.getStatus().network.reconnectCount, 2);
+
+    // 5. Laptop Hibernate / Sleep wake-up (+120s clock jump) -> clean forced reconnect!
+    fakeNow += 120_000;
+    const wakeRes = await svc.checkNetworkAndHealth();
+    assert.equal(wakeRes.action, 'reconnected');
+    assert.equal(wakeRes.reason, 'system_sleep_resume');
+    assert.equal(destroyCount, 3);
+    assert.equal(svc.getStatus().network.reconnectCount, 3);
+    assert.equal(svc.getStatus().network.lastReconnectReason, 'system_sleep_resume');
+
+    // 6. Disconnected shard stuck > 45s (2 normal ticks of 25s each) -> disconnect_watchdog reconnect!
+    createdClients[createdClients.length - 1].emit('shardDisconnect');
+    assert.equal(svc.getStatus().gateway.connected, false);
+    fakeNow += 25_000;
+    assert.equal((await svc.checkNetworkAndHealth()).action, 'noop');
+    fakeNow += 25_000;
+    const wdRes = await svc.checkNetworkAndHealth();
+    assert.equal(wdRes.action, 'reconnected');
+    assert.equal(wdRes.reason, 'disconnect_watchdog');
+    assert.equal(destroyCount, 4);
+    assert.equal(svc.getStatus().gateway.connected, true);
+
+    await svc.shutdown();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

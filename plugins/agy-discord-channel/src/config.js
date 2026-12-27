@@ -93,14 +93,38 @@ function loadConfig(inputEnv = process.env) {
 
   const token = (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || '').trim();
   const botUserId = (env.DISCORD_BOT_USER_ID || env.DISCORD_BOT_ID || '').trim();
-  const proxyUrl = (
-    env.DISCORD_PROXY_URL ||
+  const explicitDiscordProxy = (env.DISCORD_PROXY_URL || '').trim();
+  const envProxyFallback = (
     env.HTTPS_PROXY ||
     env.https_proxy ||
     env.HTTP_PROXY ||
     env.http_proxy ||
     ''
   ).trim();
+  const proxyModeRaw = (env.DISCORD_PROXY_MODE || '').trim().toLowerCase();
+  const explicitLower = explicitDiscordProxy.toLowerCase();
+
+  let proxyMode = 'static';
+  let proxyUrl = '';
+  if (proxyModeRaw === 'system' || proxyModeRaw === 'auto' || explicitLower === 'system' || explicitLower === 'auto') {
+    proxyMode = process.platform === 'win32' ? 'system' : 'static';
+    proxyUrl = process.platform === 'win32' ? '' : envProxyFallback;
+  } else if (proxyModeRaw === 'direct' || proxyModeRaw === 'none' || explicitLower === 'direct' || explicitLower === 'none') {
+    proxyMode = 'direct';
+    proxyUrl = '';
+  } else if (proxyModeRaw === 'static') {
+    proxyMode = 'static';
+    proxyUrl = explicitDiscordProxy || envProxyFallback;
+  } else if (explicitDiscordProxy) {
+    proxyMode = 'static';
+    proxyUrl = explicitDiscordProxy;
+  } else if (process.platform === 'win32' && !envProxyFallback) {
+    proxyMode = 'system';
+    proxyUrl = '';
+  } else {
+    proxyMode = 'static';
+    proxyUrl = envProxyFallback;
+  }
 
   const uploadModeRaw = (env.DISCORD_UPLOAD_MODE || 'auto').trim().toLowerCase();
   const uploadMode = ['auto', 'cloud', 'multipart'].includes(uploadModeRaw)
@@ -117,6 +141,7 @@ function loadConfig(inputEnv = process.env) {
     token,
     tokenConfigured: token.length > 0,
     botUserId,
+    proxyMode,
     proxyUrl,
     insecureTls: parseBool(env.DISCORD_INSECURE_TLS, env.NODE_TLS_REJECT_UNAUTHORIZED === '0'),
     messageContentIntent: parseBool(env.DISCORD_MESSAGE_CONTENT_INTENT, true),
@@ -125,6 +150,8 @@ function loadConfig(inputEnv = process.env) {
     requirePinnedSession: parseBool(env.AGY_DISCORD_REQUIRE_PIN, false),
     drainIntervalMs: parseInteger(env.AGY_DISCORD_DRAIN_INTERVAL_MS, 1000),
     envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3000),
+    networkWatchIntervalMs: Math.max(1000, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5000)),
+    sleepJumpThresholdMs: Math.max(10000, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 30000)),
     restTimeoutMs: Math.max(5000, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45000)),
     restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
     transferTimeoutMs: Math.max(5000, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 60000)),

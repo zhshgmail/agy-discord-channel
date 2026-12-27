@@ -350,7 +350,9 @@ var require_config = __commonJS({
       fs2.writeFileSync(tmp, content, { mode: 384 }), fs2.renameSync(tmp, filePath);
     }
     function loadConfig2(inputEnv = process.env) {
-      let rawInputEnv = { ...inputEnv }, env = { ...rawInputEnv }, initialPaths = resolvePaths(env), networkEnvLoaded = loadEnvFile(initialPaths.networkEnvFile, env), envLoaded = loadEnvFile(initialPaths.envFile, env), paths = resolvePaths(env), token = (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || "").trim(), botUserId = (env.DISCORD_BOT_USER_ID || env.DISCORD_BOT_ID || "").trim(), proxyUrl = (env.DISCORD_PROXY_URL || env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim(), uploadModeRaw = (env.DISCORD_UPLOAD_MODE || "auto").trim().toLowerCase(), uploadMode = ["auto", "cloud", "multipart"].includes(uploadModeRaw) ? uploadModeRaw : "auto";
+      let rawInputEnv = { ...inputEnv }, env = { ...rawInputEnv }, initialPaths = resolvePaths(env), networkEnvLoaded = loadEnvFile(initialPaths.networkEnvFile, env), envLoaded = loadEnvFile(initialPaths.envFile, env), paths = resolvePaths(env), token = (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || "").trim(), botUserId = (env.DISCORD_BOT_USER_ID || env.DISCORD_BOT_ID || "").trim(), explicitDiscordProxy = (env.DISCORD_PROXY_URL || "").trim(), envProxyFallback = (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim(), proxyModeRaw = (env.DISCORD_PROXY_MODE || "").trim().toLowerCase(), explicitLower = explicitDiscordProxy.toLowerCase(), proxyMode = "static", proxyUrl = "";
+      proxyModeRaw === "system" || proxyModeRaw === "auto" || explicitLower === "system" || explicitLower === "auto" ? (proxyMode = process.platform === "win32" ? "system" : "static", proxyUrl = process.platform === "win32" ? "" : envProxyFallback) : proxyModeRaw === "direct" || proxyModeRaw === "none" || explicitLower === "direct" || explicitLower === "none" ? (proxyMode = "direct", proxyUrl = "") : proxyModeRaw === "static" ? (proxyMode = "static", proxyUrl = explicitDiscordProxy || envProxyFallback) : explicitDiscordProxy ? (proxyMode = "static", proxyUrl = explicitDiscordProxy) : process.platform === "win32" && !envProxyFallback ? (proxyMode = "system", proxyUrl = "") : (proxyMode = "static", proxyUrl = envProxyFallback);
+      let uploadModeRaw = (env.DISCORD_UPLOAD_MODE || "auto").trim().toLowerCase(), uploadMode = ["auto", "cloud", "multipart"].includes(uploadModeRaw) ? uploadModeRaw : "auto";
       return {
         rawInputEnv,
         reload: () => loadConfig2(rawInputEnv),
@@ -361,6 +363,7 @@ var require_config = __commonJS({
         token,
         tokenConfigured: token.length > 0,
         botUserId,
+        proxyMode,
         proxyUrl,
         insecureTls: parseBool(env.DISCORD_INSECURE_TLS, env.NODE_TLS_REJECT_UNAUTHORIZED === "0"),
         messageContentIntent: parseBool(env.DISCORD_MESSAGE_CONTENT_INTENT, !0),
@@ -369,6 +372,8 @@ var require_config = __commonJS({
         requirePinnedSession: parseBool(env.AGY_DISCORD_REQUIRE_PIN, !1),
         drainIntervalMs: parseInteger(env.AGY_DISCORD_DRAIN_INTERVAL_MS, 1e3),
         envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3e3),
+        networkWatchIntervalMs: Math.max(1e3, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5e3)),
+        sleepJumpThresholdMs: Math.max(1e4, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 3e4)),
         restTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45e3)),
         restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
         transferTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 6e4)),
@@ -1386,7 +1391,34 @@ function handleConfigureCommand(config, subArgs) {
 `);
     return;
   }
-  saveEnvKey(config.paths.envFile, "DISCORD_BOT_TOKEN", first.trim()), flags.botId && saveEnvKey(config.paths.envFile, "DISCORD_BOT_USER_ID", flags.botId.trim()), flags.proxy && saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", flags.proxy.trim());
+  if (first === "proxy") {
+    let target = String(positional[1] || flags.proxy || "").trim();
+    if (!target)
+      throw new Error("Usage: agy-discord configure proxy <URL|system|direct|clear>");
+    let lower = target.toLowerCase();
+    if (lower === "clear") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", ""), process.stdout.write(`Cleared DISCORD_PROXY_URL / DISCORD_PROXY_MODE in ${config.paths.envFile}.
+`);
+      return;
+    }
+    if (lower === "system" || lower === "auto") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "system"), process.stdout.write(`Set DISCORD_PROXY_MODE=system in ${config.paths.envFile} (auto-tracks Windows system proxy).
+`);
+      return;
+    }
+    if (lower === "direct" || lower === "none") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "direct"), process.stdout.write(`Set DISCORD_PROXY_MODE=direct in ${config.paths.envFile}.
+`);
+      return;
+    }
+    saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", target), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "static"), process.stdout.write(`Set DISCORD_PROXY_URL=${target} (static) in ${config.paths.envFile}.
+`);
+    return;
+  }
+  if (saveEnvKey(config.paths.envFile, "DISCORD_BOT_TOKEN", first.trim()), flags.botId && saveEnvKey(config.paths.envFile, "DISCORD_BOT_USER_ID", flags.botId.trim()), flags.proxy) {
+    let p = flags.proxy.trim(), pl = p.toLowerCase();
+    pl === "system" || pl === "auto" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "system")) : pl === "direct" || pl === "none" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "direct")) : pl === "clear" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "")) : saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", p);
+  }
   let updated = loadConfig();
   process.stdout.write(
     `Saved token (${maskToken(updated.token)}) to ${updated.paths.envFile} (mode 0600).
@@ -1439,8 +1471,9 @@ function printHelp() {
       "",
       "Commands:",
       "  status | doctor                            Show bot, session binding, queue, and access status",
-      "  configure [<bot_token>|clear] [--bot-id X] [--proxy URL]",
+      "  configure [<bot_token>|clear] [--bot-id X] [--proxy URL|system|direct|clear]",
       "                                             Save or clear DISCORD_BOT_TOKEN in state .env",
+      "  configure proxy <URL|system|direct|clear>  Switch static proxy, Windows dynamic system proxy, or direct mode",
       "  access [status]                            Show access policy",
       "  access pair <code>                         Approve a 6-char DM pairing code",
       "  access deny <code>                         Reject a pending pairing code",

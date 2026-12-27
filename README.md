@@ -108,9 +108,9 @@ The plugin runs cross-platform via `node ./runtime/mcp-server.cjs` and `node ./r
 
 Because Antigravity Desktop App can hold multiple conversation tabs simultaneously, it preserves the exact same **1 Bot = 1 Main Agent Brain** philosophy (all DMs, channels, and threads route into **one** pinned main conversation so cross-thread context stays unified) via explicit session pinning:
 
-1. Copy `plugins/agy-discord-channel` to `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel` and configure your token:
+1. Copy `plugins/agy-discord-channel` to `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel` and configure your token (`--proxy system` tracks Windows Internet Settings `ProxyEnable`/`ProxyServer` automatically across corporate LAN, VPN, direct home Wi-Fi, and Hibernate/Sleep wake-ups with zero App restart):
    ```powershell
-   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy "http://proxy.example.com:8080"
+   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy system
    ```
 2. Open the single Antigravity App conversation that should act as this bot's main brain, and ask the agent to call `discord_bind_session` (writes `sessions/pinned.json`). Unrelated App tabs and subagents can no longer hijack inbound Discord messages or receive Discord TUI banners, while App restarts automatically refresh rotated Language Server credentials in `sessions/ls-credentials.json`.
 3. To pause inbound delivery without disconnecting the bot, call `discord_unbind_session`; to move the bot's main brain to another conversation later, call `discord_bind_session` from that conversation. Set `AGY_DISCORD_REQUIRE_PIN=1` to require an explicit pin before any App-mode inbound push.
@@ -199,7 +199,8 @@ agy-discord unbind-session [--clear]                       # Pause/unpin inbound
 | :--- | :--- | :--- |
 | `DISCORD_INSTANCE` | `default` | Selects `~/.gemini/channels/discord/<instance>` state directory. |
 | `DISCORD_STATE_DIR` | *(derived)* | Explicit state directory override. |
-| `DISCORD_PROXY_URL` | *(unset)* | HTTP/HTTPS proxy URL (falls back to `HTTPS_PROXY` / `HTTP_PROXY`). |
+| `DISCORD_PROXY_URL` | *(unset)* | HTTP/HTTPS proxy URL (falls back to `HTTPS_PROXY` / `HTTP_PROXY`), or `system` / `direct`. |
+| `DISCORD_PROXY_MODE` | `auto` | On Windows (`win32`), `system` dynamically tracks Registry `ProxyEnable`/`ProxyServer` and hot-reconnects on VPN/network switches or Hibernate/Sleep wake-ups (Linux/WSL stays static). |
 | `DISCORD_REST_TIMEOUT_MS` | `45000` | Per-attempt Discord REST API timeout in milliseconds. |
 | `DISCORD_REST_RETRIES` | `2` | Discord REST retry count on transient timeout/5xx errors. |
 | `DISCORD_TRANSFER_TIMEOUT_MS` | `60000` | Per-attempt timeout (ms) for attachment `PUT` uploads and CDN `GET` downloads. |

@@ -107,9 +107,9 @@ alias agy-bot='~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord-inst
 
 针对桌面端 App 同时存在多个对话标签页的场景，插件严格保持 **“1 个 Bot = 1 个主会话大脑”** 哲学（所有 DM、频道、子 Thread 全部汇聚进同一个已固定主会话，跨 Thread 上下文完整打通），并通过显式会话固定防止其他标签页或 Subagent 劫持：
 
-1. 将 `plugins/agy-discord-channel` 放入 `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel`，并在 PowerShell 中写入 Token 与代理：
+1. 将 `plugins/agy-discord-channel` 放入 `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel`，并在 PowerShell 中写入 Token（传入 `--proxy system` 即可自动跟随 Windows 系统代理设置，在公司内网 / VPN / 家庭直连公网切换以及休眠/冬眠唤醒后自动热重连，无需重启 App，且零影响 Linux/WSL `agy` CLI）：
    ```powershell
-   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy "http://proxy.example.com:8080"
+   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy system
    ```
 2. 在希望作为该 Bot 主大脑的 Antigravity App 会话中调用 `discord_bind_session`（写入 `sessions/pinned.json`）。之后其他无关标签页与 Subagent 既不会劫持入站消息，也不会收到 Discord 横幅提示；App 重启后新的 Language Server 端口与 CSRF 凭据会自动在 `sessions/ls-credentials.json` 刷新而不会覆盖绑定关系。
 3. 需要临时暂停入站推送时调用 `discord_unbind_session`（队列消息不丢）；需要切换主会话时，在新对话中调用 `discord_bind_session` 即可无缝切换。设置 `AGY_DISCORD_REQUIRE_PIN=1` 可强制要求显式固定后才允许 App 模式推送。

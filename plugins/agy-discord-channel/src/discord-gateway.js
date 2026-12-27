@@ -10,6 +10,7 @@ const {
   lookupGuildPolicy,
 } = require('./access');
 const { loadConfig } = require('./config');
+const { resolveEffectiveProxy } = require('./network-env');
 const {
   checkReplyReceipt,
   enqueueInbound,
@@ -116,10 +117,16 @@ function gatewayResourceSnapshot(client) {
   };
 }
 
-function configureNetwork(config, logger) {
+function configureNetwork(config, logger, options = {}) {
   if (config.insecureTls) {
     process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
   }
+  const effectiveProxyUrl =
+    options.effectiveProxyUrl !== undefined
+      ? String(options.effectiveProxyUrl || '').trim()
+      : String(config.proxyUrl || '').trim();
+  const useDynamicWsShim = Boolean(options.useDynamicWsShim || effectiveProxyUrl);
+
   const transferTimeoutMs = Math.max(5000, Number(config.transferTimeoutMs) || DEFAULT_TRANSFER_TIMEOUT_MS);
   const poolTimeouts = {
     connectTimeout: 20000,
@@ -131,23 +138,23 @@ function configureNetwork(config, logger) {
   let dispatcher = null;
   try {
     const { Agent, ProxyAgent, setGlobalDispatcher } = require('undici');
-    if (config.proxyUrl) {
+    if (effectiveProxyUrl) {
       dispatcher = new ProxyAgent({
-        uri: config.proxyUrl,
+        uri: effectiveProxyUrl,
         ...poolTimeouts,
         requestTls: { rejectUnauthorized: !config.insecureTls },
         proxyTls: { rejectUnauthorized: !config.insecureTls },
       });
       setGlobalDispatcher(dispatcher);
-      logger('INFO', 'Configured Discord HTTP proxy');
+      logger('INFO', 'Configured Discord HTTP proxy', { proxyUrl: effectiveProxyUrl });
     } else {
       dispatcher = new Agent({
         ...poolTimeouts,
         ...(config.insecureTls ? { connect: { rejectUnauthorized: false } } : {}),
       });
-      if (config.insecureTls) {
-        setGlobalDispatcher(dispatcher);
-      }
+      // Always install the direct Agent globally so switching from ProxyAgent -> direct clears the stale proxy
+      setGlobalDispatcher(dispatcher);
+      logger('INFO', 'Configured Discord direct HTTP transport');
     }
   } catch (err) {
     logger('WARN', 'Failed to configure Discord HTTP dispatcher', {
@@ -155,7 +162,7 @@ function configureNetwork(config, logger) {
     });
   }
 
-  if (config.proxyUrl && !('bun' in process.versions)) {
+  if (useDynamicWsShim && !('bun' in process.versions)) {
     try {
       process.versions.bun = 'agy-discord-channel';
     } catch {}
@@ -163,14 +170,29 @@ function configureNetwork(config, logger) {
   return dispatcher;
 }
 
+function isLoopbackUrl(url) {
+  try {
+    const host = new URL(String(url)).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 function getHttpFetch(deps = {}, dispatcher = null) {
   if (typeof deps.fetch === 'function') return deps.fetch;
   try {
     const undici = require('undici');
     if (typeof undici.fetch === 'function') {
-      return dispatcher
-        ? (url, init = {}) => undici.fetch(url, { ...init, dispatcher })
-        : undici.fetch;
+      if (!dispatcher) return undici.fetch;
+      let directAgent = null;
+      return (url, init = {}) => {
+        if (isLoopbackUrl(url)) {
+          if (!directAgent) directAgent = new undici.Agent();
+          return undici.fetch(url, { ...init, dispatcher: directAgent });
+        }
+        return undici.fetch(url, { ...init, dispatcher });
+      };
     }
   } catch {}
   return globalThis.fetch;
@@ -459,9 +481,25 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
   };
   let draining = false;
   let shuttingDown = false;
+  let reconnectInFlight = false;
   let drainTimer = null;
   let envWatchTimer = null;
+  let networkWatchTimer = null;
   let approvalTimer = null;
+  const nowFn = () => (typeof deps.now === 'function' ? deps.now() : Date.now());
+  let lastWatchdogTickAt = nowFn();
+  let disconnectedSince = null;
+  let consecutiveLoginFailures = 0;
+  let nextRetryAfter = 0;
+  let networkState = {
+    proxyMode: config.proxyMode || 'static',
+    activeProxyUrl: config.proxyUrl || '',
+    activeProxySource: config.proxyUrl ? 'static_env' : 'uninitialized',
+    dynamicProxy: config.proxyMode === 'system',
+    reconnectCount: 0,
+    lastReconnectReason: null,
+    lastReconnectAt: null,
+  };
 
   function verifyStillReceiver() {
     if (!gatewayState.receiverOwned || !myLockRecord) return false;
@@ -649,141 +687,322 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     }
   }
 
-  async function tryConnectGateway() {
-    if (shuttingDown || gatewayState.started) return gatewayState;
-
-    config = typeof config.reload === 'function' ? config.reload() : loadConfig();
-    if (config.loginDisabled) {
-      gatewayState.reason = 'login_disabled';
-      writeHealthSnapshot();
-      return gatewayState;
+  async function teardownClientOnly() {
+    gatewayState.started = false;
+    gatewayState.connected = false;
+    if (client) {
+      const toClose = client;
+      client = null;
+      await settleBounded(() => toClose.destroy(), SHUTDOWN_STEP_TIMEOUT_MS);
     }
-    if (!config.tokenConfigured) {
-      gatewayState.reason = 'token_missing';
-      writeHealthSnapshot();
-      return gatewayState;
-    }
-
-    const lock = acquireReceiverLock(config.paths, ownerAgy);
-    if (!lock.acquired) {
-      gatewayState = {
-        ...gatewayState,
-        started: false,
-        connected: false,
-        receiverOwned: false,
-        receiverHolder: lock.holder,
-        reason: 'another_session_owns_instance',
-      };
-      logger('WARN', 'Another live AGY session already owns this Discord bot instance', {
-        instance: config.paths.instance,
-        holderMcpPid: lock.holder?.mcpPid,
-        holderAgyPid: lock.holder?.ownerAgyPid,
-      });
-      writeHealthSnapshot();
-      return gatewayState;
-    }
-    if (lock.reclaimedStalePid) {
-      logger('WARN', 'Reclaimed stale Discord receiver lock from dead process', {
-        stalePid: lock.reclaimedStalePid,
-        instance: config.paths.instance,
-      });
-    }
-    myLockRecord = lock.holder;
-    gatewayState.receiverOwned = true;
-    gatewayState.receiverHolder = lock.holder;
-
-    httpDispatcher = configureNetwork(config, logger);
-    const discord = deps.discord || require('discord.js');
-    const { Client, Events, GatewayIntentBits, Partials } = discord;
-
-    const intents = [
-      GatewayIntentBits.DirectMessages,
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-    ];
-    if (config.messageContentIntent !== false) {
-      intents.push(GatewayIntentBits.MessageContent);
-    }
-
-    const nextClient = new Client({
-      intents,
-      partials: [Partials.Channel],
-      rest: {
-        timeout: Math.max(5000, Number(config.restTimeoutMs) || DEFAULT_REST_TIMEOUT_MS),
-        retries: Math.max(0, Math.min(Number(config.restRetries ?? 2), 5)),
-      },
-      ...discordCacheOptions(discord),
-    });
-
-    nextClient.on('error', (err) => {
-      logger('WARN', 'Discord client error', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    });
-
-    nextClient.on(Events.ClientReady, (readyClient) => {
-      gatewayState.connected = true;
-      gatewayState.reason = 'connected';
-      gatewayState.botTag = readyClient.user?.tag || null;
-      gatewayState.botId = readyClient.user?.id || config.botUserId || null;
-      logger('INFO', 'Discord gateway connected', {
-        botTag: gatewayState.botTag,
-        botId: gatewayState.botId,
-        instance: config.paths.instance,
-      });
-      writeHealthSnapshot();
-      void drainPendingQueue();
-    });
-
-    nextClient.on(Events.MessageCreate, (msg) => {
-      void handleInboundMessage(msg);
-    });
-
-    try {
-      gatewayState.started = true;
-      gatewayState.reason = 'connecting';
-      await nextClient.login(config.token);
-      client = nextClient;
-      if (client.user) {
-        gatewayState.connected = true;
-        gatewayState.reason = 'connected';
-        gatewayState.botTag = client.user.tag || null;
-        gatewayState.botId = client.user.id || config.botUserId || null;
-      }
-      writeHealthSnapshot();
-      void drainPendingQueue();
-      return gatewayState;
-    } catch (err) {
-      gatewayState.started = false;
-      gatewayState.connected = false;
-      gatewayState.reason = `login_failed: ${err instanceof Error ? err.message : String(err)}`;
-      releaseReceiverLock(config.paths, myLockRecord);
-      myLockRecord = null;
-      gatewayState.receiverOwned = false;
-      await settleBounded(() => nextClient.destroy(), 2000);
-      logger('ERROR', 'Discord gateway login failed', { error: gatewayState.reason });
-      writeHealthSnapshot();
-      return gatewayState;
+    if (httpDispatcher && typeof httpDispatcher.close === 'function') {
+      const dispatcherToClose = httpDispatcher;
+      httpDispatcher = null;
+      await settleBounded(() => dispatcherToClose.close(), 1000);
     }
   }
 
+  async function tryConnectGateway(connectOpts = {}) {
+    const forceReconnect = Boolean(connectOpts.forceReconnect);
+    const reason = String(connectOpts.reason || 'initial');
+    if (shuttingDown || reconnectInFlight) return gatewayState;
+    if (!forceReconnect && gatewayState.started) return gatewayState;
+
+    reconnectInFlight = true;
+    try {
+      config = typeof config.reload === 'function' ? config.reload() : loadConfig();
+      if (config.loginDisabled) {
+        gatewayState.reason = 'login_disabled';
+        writeHealthSnapshot();
+        return gatewayState;
+      }
+      if (!config.tokenConfigured) {
+        gatewayState.reason = 'token_missing';
+        writeHealthSnapshot();
+        return gatewayState;
+      }
+
+      if (forceReconnect) {
+        logger('INFO', 'Reconnecting Discord gateway', { reason });
+        await teardownClientOnly();
+        networkState.reconnectCount += 1;
+        networkState.lastReconnectReason = reason;
+        networkState.lastReconnectAt = new Date(nowFn()).toISOString();
+      }
+
+      if (!verifyStillReceiver()) {
+        const lock = acquireReceiverLock(config.paths, ownerAgy);
+        if (!lock.acquired) {
+          gatewayState = {
+            ...gatewayState,
+            started: false,
+            connected: false,
+            receiverOwned: false,
+            receiverHolder: lock.holder,
+            reason: 'another_session_owns_instance',
+          };
+          logger('WARN', 'Another live AGY session already owns this Discord bot instance', {
+            instance: config.paths.instance,
+            holderMcpPid: lock.holder?.mcpPid,
+            holderAgyPid: lock.holder?.ownerAgyPid,
+          });
+          writeHealthSnapshot();
+          return gatewayState;
+        }
+        if (lock.reclaimedStalePid) {
+          logger('WARN', 'Reclaimed stale Discord receiver lock from dead process', {
+            stalePid: lock.reclaimedStalePid,
+            instance: config.paths.instance,
+          });
+        }
+        myLockRecord = lock.holder;
+        gatewayState.receiverOwned = true;
+        gatewayState.receiverHolder = lock.holder;
+      }
+
+      const resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy;
+      const resolvedProxy = await resolveProxyFn(config, deps);
+      const effectiveProxyUrl =
+        resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== undefined
+          ? resolvedProxy.proxyUrl
+          : networkState.activeProxyUrl || config.proxyUrl || '';
+
+      networkState = {
+        ...networkState,
+        proxyMode: resolvedProxy.mode || config.proxyMode || 'static',
+        activeProxyUrl: effectiveProxyUrl,
+        activeProxySource: resolvedProxy.source || (effectiveProxyUrl ? 'static_env' : 'direct'),
+        dynamicProxy: Boolean(resolvedProxy.dynamic),
+      };
+
+      const configureNetFn = deps.configureNetwork || configureNetwork;
+      httpDispatcher = configureNetFn(config, logger, {
+        effectiveProxyUrl,
+        useDynamicWsShim: Boolean(resolvedProxy.dynamic || effectiveProxyUrl),
+      });
+
+      const discord = deps.discord || require('discord.js');
+      const { Client, Events, GatewayIntentBits, Partials } = discord;
+
+      const intents = [
+        GatewayIntentBits.DirectMessages,
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+      ];
+      if (config.messageContentIntent !== false) {
+        intents.push(GatewayIntentBits.MessageContent);
+      }
+
+      const nextClient = new Client({
+        intents,
+        partials: [Partials.Channel],
+        rest: {
+          timeout: Math.max(5000, Number(config.restTimeoutMs) || DEFAULT_REST_TIMEOUT_MS),
+          retries: Math.max(0, Math.min(Number(config.restRetries ?? 2), 5)),
+        },
+        ...discordCacheOptions(discord),
+      });
+
+      nextClient.on('error', (err) => {
+        logger('WARN', 'Discord client error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+      nextClient.on('shardDisconnect', () => {
+        if (client !== nextClient) return;
+        gatewayState.connected = false;
+        gatewayState.reason = 'disconnected';
+        if (!disconnectedSince) disconnectedSince = nowFn();
+        writeHealthSnapshot();
+      });
+
+      nextClient.on('invalidated', () => {
+        if (client !== nextClient) return;
+        gatewayState.connected = false;
+        gatewayState.reason = 'session_invalidated';
+        if (!disconnectedSince) disconnectedSince = nowFn();
+        writeHealthSnapshot();
+      });
+
+      nextClient.on('shardResume', () => {
+        if (client !== nextClient) return;
+        gatewayState.connected = true;
+        gatewayState.reason = 'connected';
+        disconnectedSince = null;
+        writeHealthSnapshot();
+        void drainPendingQueue();
+      });
+
+      nextClient.on('shardReady', () => {
+        if (client !== nextClient) return;
+        gatewayState.connected = true;
+        gatewayState.reason = 'connected';
+        disconnectedSince = null;
+        writeHealthSnapshot();
+        void drainPendingQueue();
+      });
+
+      nextClient.on(Events.ClientReady, (readyClient) => {
+        if (client && client !== nextClient) return;
+        gatewayState.connected = true;
+        gatewayState.reason = 'connected';
+        gatewayState.botTag = readyClient.user?.tag || null;
+        gatewayState.botId = readyClient.user?.id || config.botUserId || null;
+        disconnectedSince = null;
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Discord gateway connected', {
+          botTag: gatewayState.botTag,
+          botId: gatewayState.botId,
+          instance: config.paths.instance,
+          proxySource: networkState.activeProxySource,
+        });
+        writeHealthSnapshot();
+        void drainPendingQueue();
+      });
+
+      nextClient.on(Events.MessageCreate, (msg) => {
+        if (client !== nextClient) return;
+        void handleInboundMessage(msg);
+      });
+
+      try {
+        gatewayState.started = true;
+        gatewayState.reason = forceReconnect ? `reconnecting:${reason}` : 'connecting';
+        client = nextClient;
+        await nextClient.login(config.token);
+        if (nextClient.user) {
+          gatewayState.connected = true;
+          gatewayState.reason = 'connected';
+          gatewayState.botTag = nextClient.user.tag || null;
+          gatewayState.botId = nextClient.user.id || config.botUserId || null;
+          disconnectedSince = null;
+        }
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        writeHealthSnapshot();
+        void drainPendingQueue();
+        return gatewayState;
+      } catch (err) {
+        if (client === nextClient) client = null;
+        gatewayState.started = false;
+        gatewayState.connected = false;
+        gatewayState.reason = `login_failed: ${err instanceof Error ? err.message : String(err)}`;
+        consecutiveLoginFailures += 1;
+        const backoffMs = Math.min(30000, 5000 * 2 ** Math.min(consecutiveLoginFailures - 1, 3));
+        nextRetryAfter = nowFn() + backoffMs;
+        releaseReceiverLock(config.paths, myLockRecord);
+        myLockRecord = null;
+        gatewayState.receiverOwned = false;
+        await settleBounded(() => nextClient.destroy(), 2000);
+        if (httpDispatcher && typeof httpDispatcher.close === 'function') {
+          const d = httpDispatcher;
+          httpDispatcher = null;
+          await settleBounded(() => d.close(), 1000);
+        }
+        logger('ERROR', 'Discord gateway login failed', {
+          error: gatewayState.reason,
+          retryInMs: backoffMs,
+        });
+        writeHealthSnapshot();
+        return gatewayState;
+      }
+    } finally {
+      reconnectInFlight = false;
+    }
+  }
+
+  async function checkNetworkAndHealth() {
+    if (shuttingDown || reconnectInFlight) return { action: 'skipped' };
+
+    const now = nowFn();
+    const elapsed = now - lastWatchdogTickAt;
+    lastWatchdogTickAt = now;
+    const sleepThreshold = Math.max(10000, Number(config.sleepJumpThresholdMs) || 30000);
+    const sleepJumpMs = elapsed > sleepThreshold ? elapsed : 0;
+
+    const fresh = typeof config.reload === 'function' ? config.reload() : loadConfig();
+    config = fresh;
+    if (!fresh.tokenConfigured || fresh.loginDisabled) {
+      return { action: 'idle' };
+    }
+
+    const resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy;
+    const resolvedProxy = await resolveProxyFn(fresh, deps);
+
+    // 1. Sleep / hibernate wake-up: tear down stale sockets & refresh network immediately
+    if (sleepJumpMs > 0) {
+      consecutiveLoginFailures = 0;
+      nextRetryAfter = 0;
+      logger('INFO', 'Detected system sleep/hibernate resume; reconnecting Discord gateway', {
+        gapMs: sleepJumpMs,
+        nextProxy: resolvedProxy.proxyUrl || '(direct)',
+      });
+      await tryConnectGateway({ forceReconnect: true, reason: 'system_sleep_resume' });
+      return { action: 'reconnected', reason: 'system_sleep_resume', gapMs: sleepJumpMs };
+    }
+
+    // 2. Proxy change (Windows Registry ProxyEnable/ProxyServer toggle or live .env update)
+    const proxyChanged =
+      !resolvedProxy.error &&
+      resolvedProxy.proxyUrl !== null &&
+      resolvedProxy.proxyUrl !== undefined &&
+      resolvedProxy.proxyUrl !== networkState.activeProxyUrl;
+
+    if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
+      consecutiveLoginFailures = 0;
+      nextRetryAfter = 0;
+      logger('INFO', 'Detected proxy change; hot-reconnecting Discord gateway', {
+        from: networkState.activeProxyUrl || '(direct)',
+        to: resolvedProxy.proxyUrl || '(direct)',
+        source: resolvedProxy.source,
+      });
+      await tryConnectGateway({ forceReconnect: true, reason: 'proxy_changed' });
+      return { action: 'reconnected', reason: 'proxy_changed', proxyUrl: resolvedProxy.proxyUrl };
+    }
+
+    // 3. Disconnected shard watchdog (stuck > 45s after NIC/VPN change)
+    if (gatewayState.started && !gatewayState.connected && disconnectedSince && now - disconnectedSince >= 45000) {
+      logger('WARN', 'Discord gateway disconnected too long; forcing clean reconnect', {
+        disconnectedMs: now - disconnectedSince,
+      });
+      await tryConnectGateway({ forceReconnect: true, reason: 'disconnect_watchdog' });
+      return { action: 'reconnected', reason: 'disconnect_watchdog' };
+    }
+
+    // 4. Retry after offline / transient login failure once backoff elapses
+    if (!gatewayState.started && now >= nextRetryAfter) {
+      await tryConnectGateway({ forceReconnect: false, reason: 'retry' });
+      return { action: 'retried' };
+    }
+
+    return { action: 'noop' };
+  }
+
   async function start() {
-    await tryConnectGateway();
+    lastWatchdogTickAt = nowFn();
+    await tryConnectGateway({ forceReconnect: false, reason: 'startup' });
     drainTimer = setInterval(() => {
       void drainPendingQueue();
     }, Math.max(250, config.drainIntervalMs));
     if (typeof drainTimer.unref === 'function') drainTimer.unref();
 
     envWatchTimer = setInterval(() => {
-      if (!gatewayState.started && !shuttingDown) {
+      if (!gatewayState.started && !shuttingDown && nowFn() >= nextRetryAfter) {
         const fresh = typeof config.reload === 'function' ? config.reload() : loadConfig();
         if (fresh.tokenConfigured && !fresh.loginDisabled) {
-          void tryConnectGateway();
+          void tryConnectGateway({ forceReconnect: false, reason: 'env_watch' });
         }
       }
       writeHealthSnapshot();
     }, Math.max(1000, config.envPollIntervalMs));
     if (typeof envWatchTimer.unref === 'function') envWatchTimer.unref();
+
+    networkWatchTimer = setInterval(() => {
+      void checkNetworkAndHealth();
+    }, Math.max(1000, config.networkWatchIntervalMs || 5000));
+    if (typeof networkWatchTimer.unref === 'function') networkWatchTimer.unref();
 
     approvalTimer = setInterval(() => {
       void checkPairingApprovals();
@@ -796,20 +1015,12 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     shuttingDown = true;
     if (drainTimer) clearInterval(drainTimer);
     if (envWatchTimer) clearInterval(envWatchTimer);
+    if (networkWatchTimer) clearInterval(networkWatchTimer);
     if (approvalTimer) clearInterval(approvalTimer);
     releaseReceiverLock(config.paths, myLockRecord);
     myLockRecord = null;
     gatewayState.receiverOwned = false;
-    if (client) {
-      const toClose = client;
-      client = null;
-      await settleBounded(() => toClose.destroy(), SHUTDOWN_STEP_TIMEOUT_MS);
-    }
-    if (httpDispatcher && typeof httpDispatcher.close === 'function') {
-      const dispatcherToClose = httpDispatcher;
-      httpDispatcher = null;
-      await settleBounded(() => dispatcherToClose.close(), 1000);
-    }
+    await teardownClientOnly();
   }
 
   function requireConnectedClient() {
@@ -1278,7 +1489,8 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
       envFile: config.paths.envFile,
       accessFile: config.paths.accessPath,
       tokenConfigured: config.tokenConfigured,
-      proxyConfigured: Boolean(config.proxyUrl),
+      proxyConfigured: Boolean(networkState.activeProxyUrl || config.proxyUrl),
+      network: networkState,
       gateway: gatewayState,
       resources: gatewayResourceSnapshot(client),
       sessionRoute: {
@@ -1304,6 +1516,7 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
 
   return {
     bindSession,
+    checkNetworkAndHealth,
     createDiscordThread,
     downloadMessageAttachments,
     drainPendingQueue,
