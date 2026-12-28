@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "./hooks/session-bind.sh",
+        "command": "node ./runtime/cli.cjs bind-hook",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "./hooks/session-bind.sh",
+        "command": "node ./runtime/cli.cjs bind-hook",
         "timeout": 5
       }
     ]

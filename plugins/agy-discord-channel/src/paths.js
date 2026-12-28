@@ -15,9 +15,9 @@ function firstNonEmpty(...values) {
 function expandPath(input, env = process.env) {
   if (!input) return input;
   let value = String(input);
-  const home = env.HOME || os.homedir();
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE, os.homedir());
   if (value === '~') value = home;
-  if (value.startsWith('~/')) value = path.join(home, value.slice(2));
+  if (value.startsWith('~/') || value.startsWith('~\\')) value = path.join(home, value.slice(2));
   value = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, key) => env[key] || '');
   value = value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, key) => env[key] || '');
   return path.resolve(value);
@@ -30,7 +30,7 @@ function normalizeInstance(raw) {
 }
 
 function resolvePaths(env = process.env) {
-  const home = env.HOME || os.homedir();
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE, os.homedir());
   const geminiHome = firstNonEmpty(env.GEMINI_HOME, path.join(home, '.gemini'));
   const instance = normalizeInstance(
     firstNonEmpty(env.AGY_DISCORD_INSTANCE, env.DISCORD_INSTANCE),
@@ -71,6 +71,8 @@ function resolvePaths(env = process.env) {
     approvedDir: path.join(stateDir, 'approved'),
     inboxDir: path.join(stateDir, 'inbox'),
     sessionsDir: path.join(stateDir, 'sessions'),
+    pinnedSessionPath: path.join(stateDir, 'sessions', 'pinned.json'),
+    lsCredentialsPath: path.join(stateDir, 'sessions', 'ls-credentials.json'),
     receiverLockPath: path.join(stateDir, 'receiver.lock.json'),
     gatewayHealthPath: path.join(stateDir, 'gateway-health.json'),
     lastInboundPath: path.join(stateDir, 'last-inbound.json'),

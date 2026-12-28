@@ -10,7 +10,12 @@ const {
 } = require('./access');
 const { loadConfig, saveEnvKey } = require('./config');
 const { readQueueStatus } = require('./queue');
-const { recordHookSessionBind } = require('./session-route');
+const {
+  pinSessionBinding,
+  readPinnedSessionBinding,
+  recordHookSessionBind,
+  unpinSessionBinding,
+} = require('./session-route');
 
 function maskToken(token) {
   if (!token) return '(not set)';
@@ -19,6 +24,7 @@ function maskToken(token) {
 }
 
 function readStdinSync() {
+  if (process.stdin.isTTY) return '';
   try {
     return fs.readFileSync(0, 'utf8');
   } catch {
@@ -132,7 +138,14 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
   const injectSteps = [];
 
   const eventName = String(payload?.hookEventName || '');
-  if (eventName === 'PreInvocation' && payload?.transcriptPath) {
+  const hookConvId = String(payload?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  const pinned = readPinnedSessionBinding(config.paths);
+  const isPinnedMismatch =
+    !bindRes.record?.agyPid &&
+    pinned &&
+    (pinned.unbound === true || (pinned.conversationId && hookConvId && pinned.conversationId !== hookConvId));
+
+  if (eventName === 'PreInvocation' && payload?.transcriptPath && !isPinnedMismatch) {
     const banners = extractNewDiscordBanners(payload.transcriptPath, config.paths.tuiEchoStatePath);
     if (banners.length > 0) {
       injectSteps.push({
@@ -146,18 +159,37 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
     }
   }
 
+  const isFirstInvocationOfTurn =
+    eventName === 'SessionStart' ||
+    payload?.invocationNum === undefined ||
+    Number(payload.invocationNum) === 0;
+  const lsCredentialsMissingOrStale =
+    !bindRes.record?.lsAddress ||
+    !bindRes.record?.csrfToken ||
+    bindRes.lsCredentialsStale === true;
+
   if (
     (eventName === 'SessionStart' || eventName === 'PreInvocation') &&
     bindRes.recorded &&
-    (!bindRes.record?.lsAddress || !bindRes.record?.csrfToken)
+    !isPinnedMismatch &&
+    isFirstInvocationOfTurn &&
+    lsCredentialsMissingOrStale
   ) {
-    const bindHelper = path.join(pluginRoot, 'bin', 'agy-discord');
+    const bindCmd =
+      process.platform === 'win32'
+        ? `node "${path.join(pluginRoot, 'runtime', 'cli.cjs')}" bind-hook --no-stdin`
+        : `${path.join(pluginRoot, 'bin', 'agy-discord')} bind-hook </dev/null`;
+    const detail = bindRes.lsCredentialsStale
+      ? `[agy-discord-channel] Cached Language Server credentials are stale ` +
+        `(${bindRes.staleReason || 'ls_restarted'}${bindRes.staleAddress ? `, previous address: ${bindRes.staleAddress}` : ''}) — ` +
+        `Antigravity Language Server likely restarted (e.g. after VPN/network switch) and inbound Discord delivery is paused. ` +
+        `Run \`${bindCmd}\` once via \`run_command\` in this turn to refresh LS credentials and immediately drain queued Discord messages.`
+      : `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session ` +
+        `(inbound Discord push delivery is waiting). Run \`${bindCmd}\` ` +
+        `once via \`run_command\` in this turn to bind LS credentials.`;
     injectSteps.push({
       systemMessage: {
-        systemMessage:
-          `[agy-discord-channel] Language Server credentials are not bound yet for this agy session ` +
-          `(inbound Discord push delivery is waiting). Run \`${bindHelper} bind-hook </dev/null\` ` +
-          `once via \`run_command\` in this turn to bind LS credentials.`,
+        systemMessage: detail,
       },
     });
   }
@@ -165,10 +197,10 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
   return injectSteps.length > 0 ? { injectSteps } : {};
 }
 
-function runBindHook(env = process.env) {
+function runBindHook(env = process.env, args = []) {
   let out = {};
   try {
-    const raw = readStdinSync().trim();
+    const raw = Array.isArray(args) && args.includes('--no-stdin') ? '' : readStdinSync().trim();
     const payload = raw ? JSON.parse(raw) : {};
     const pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, '..');
     out = buildHookResponse(payload, env, pluginRoot);
@@ -391,12 +423,55 @@ function handleConfigureCommand(config, subArgs) {
     return;
   }
 
+  if (first === 'proxy') {
+    const target = String(positional[1] || flags.proxy || '').trim();
+    if (!target) {
+      throw new Error('Usage: agy-discord configure proxy <URL|system|direct|clear>');
+    }
+    const lower = target.toLowerCase();
+    if (lower === 'clear') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', '');
+      process.stdout.write(`Cleared DISCORD_PROXY_URL / DISCORD_PROXY_MODE in ${config.paths.envFile}.\n`);
+      return;
+    }
+    if (lower === 'system' || lower === 'auto') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'system');
+      process.stdout.write(`Set DISCORD_PROXY_MODE=system in ${config.paths.envFile} (auto-tracks Windows system proxy).\n`);
+      return;
+    }
+    if (lower === 'direct' || lower === 'none') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'direct');
+      process.stdout.write(`Set DISCORD_PROXY_MODE=direct in ${config.paths.envFile}.\n`);
+      return;
+    }
+    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', target);
+    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'static');
+    process.stdout.write(`Set DISCORD_PROXY_URL=${target} (static) in ${config.paths.envFile}.\n`);
+    return;
+  }
+
   saveEnvKey(config.paths.envFile, 'DISCORD_BOT_TOKEN', first.trim());
   if (flags.botId) {
     saveEnvKey(config.paths.envFile, 'DISCORD_BOT_USER_ID', flags.botId.trim());
   }
   if (flags.proxy) {
-    saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', flags.proxy.trim());
+    const p = flags.proxy.trim();
+    const pl = p.toLowerCase();
+    if (pl === 'system' || pl === 'auto') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'system');
+    } else if (pl === 'direct' || pl === 'none') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', 'direct');
+    } else if (pl === 'clear') {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', '');
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_MODE', '');
+    } else {
+      saveEnvKey(config.paths.envFile, 'DISCORD_PROXY_URL', p);
+    }
   }
   const updated = loadConfig();
   process.stdout.write(
@@ -468,8 +543,9 @@ function printHelp() {
       '',
       'Commands:',
       '  status | doctor                            Show bot, session binding, queue, and access status',
-      '  configure [<bot_token>|clear] [--bot-id X] [--proxy URL]',
+      '  configure [<bot_token>|clear] [--bot-id X] [--proxy URL|system|direct|clear]',
       '                                             Save or clear DISCORD_BOT_TOKEN in state .env',
+      '  configure proxy <URL|system|direct|clear>  Switch static proxy, Windows dynamic system proxy, or direct mode',
       '  access [status]                            Show access policy',
       '  access pair <code>                         Approve a 6-char DM pairing code',
       '  access deny <code>                         Reject a pending pairing code',
@@ -482,6 +558,8 @@ function printHelp() {
       '  access set <key> <value>',
       '  import-access --from <access.json> [--bot-id <id>] [--role-id <id>]',
       '                                             Import team allowlist & channels from Claude/Codex access.json',
+      '  bind-session [<conversation_id>]           Pin this bot instance (1 Bot = 1 Main Session) to a conversation UUID',
+      '  unbind-session [--clear]                   Pause/unpin inbound Discord delivery for this bot instance',
       '  bind-hook                                  Internal SessionStart/PreInvocation hook handler',
       '',
       'Environment:',
@@ -495,7 +573,7 @@ function printHelp() {
 function main(argv = process.argv.slice(2)) {
   const cmd = argv[0] || 'status';
   if (cmd === 'bind-hook') {
-    runBindHook(process.env);
+    runBindHook(process.env, argv.slice(1));
     return;
   }
   if (cmd === '-h' || cmd === '--help' || cmd === 'help') {
@@ -517,6 +595,18 @@ function main(argv = process.argv.slice(2)) {
   }
   if (cmd === 'import-access') {
     handleImportAccess(config, argv.slice(1));
+    return;
+  }
+  if (cmd === 'bind-session') {
+    const convId = argv[1] || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+    const pinned = pinSessionBinding(config.paths, convId, { source: 'cli_bind_session' });
+    process.stdout.write(`${JSON.stringify(pinned, null, 2)}\n`);
+    return;
+  }
+  if (cmd === 'unbind-session') {
+    const clear = argv.includes('--clear');
+    const res = unpinSessionBinding(config.paths, { source: 'cli_unbind_session', clear });
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return;
   }
   throw new Error(`Unknown command: ${cmd}. Run \`agy-discord --help\`.`);

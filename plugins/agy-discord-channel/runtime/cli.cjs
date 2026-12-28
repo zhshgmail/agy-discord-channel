@@ -237,14 +237,14 @@ var require_paths = __commonJS({
     }
     function expandPath(input, env = process.env) {
       if (!input) return input;
-      let value = String(input), home = env.HOME || os.homedir();
-      return value === "~" && (value = home), value.startsWith("~/") && (value = path2.join(home, value.slice(2))), value = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, key) => env[key] || ""), value = value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, key) => env[key] || ""), path2.resolve(value);
+      let value = String(input), home = firstNonEmpty(env.HOME, env.USERPROFILE, os.homedir());
+      return value === "~" && (value = home), (value.startsWith("~/") || value.startsWith("~\\")) && (value = path2.join(home, value.slice(2))), value = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, key) => env[key] || ""), value = value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, key) => env[key] || ""), path2.resolve(value);
     }
     function normalizeInstance(raw) {
       return firstNonEmpty(raw, "default").toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "") || "default";
     }
     function resolvePaths(env = process.env) {
-      let home = env.HOME || os.homedir(), geminiHome = firstNonEmpty(env.GEMINI_HOME, path2.join(home, ".gemini")), instance = normalizeInstance(
+      let home = firstNonEmpty(env.HOME, env.USERPROFILE, os.homedir()), geminiHome = firstNonEmpty(env.GEMINI_HOME, path2.join(home, ".gemini")), instance = normalizeInstance(
         firstNonEmpty(env.AGY_DISCORD_INSTANCE, env.DISCORD_INSTANCE)
       ), baseDir = expandPath(
         firstNonEmpty(
@@ -280,6 +280,8 @@ var require_paths = __commonJS({
         approvedDir: path2.join(stateDir, "approved"),
         inboxDir: path2.join(stateDir, "inbox"),
         sessionsDir: path2.join(stateDir, "sessions"),
+        pinnedSessionPath: path2.join(stateDir, "sessions", "pinned.json"),
+        lsCredentialsPath: path2.join(stateDir, "sessions", "ls-credentials.json"),
         receiverLockPath: path2.join(stateDir, "receiver.lock.json"),
         gatewayHealthPath: path2.join(stateDir, "gateway-health.json"),
         lastInboundPath: path2.join(stateDir, "last-inbound.json"),
@@ -348,7 +350,9 @@ var require_config = __commonJS({
       fs2.writeFileSync(tmp, content, { mode: 384 }), fs2.renameSync(tmp, filePath);
     }
     function loadConfig2(inputEnv = process.env) {
-      let rawInputEnv = { ...inputEnv }, env = { ...rawInputEnv }, initialPaths = resolvePaths(env), networkEnvLoaded = loadEnvFile(initialPaths.networkEnvFile, env), envLoaded = loadEnvFile(initialPaths.envFile, env), paths = resolvePaths(env), token = (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || "").trim(), botUserId = (env.DISCORD_BOT_USER_ID || env.DISCORD_BOT_ID || "").trim(), proxyUrl = (env.DISCORD_PROXY_URL || env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim(), uploadModeRaw = (env.DISCORD_UPLOAD_MODE || "auto").trim().toLowerCase(), uploadMode = ["auto", "cloud", "multipart"].includes(uploadModeRaw) ? uploadModeRaw : "auto";
+      let rawInputEnv = { ...inputEnv }, env = { ...rawInputEnv }, initialPaths = resolvePaths(env), networkEnvLoaded = loadEnvFile(initialPaths.networkEnvFile, env), envLoaded = loadEnvFile(initialPaths.envFile, env), paths = resolvePaths(env), token = (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || "").trim(), botUserId = (env.DISCORD_BOT_USER_ID || env.DISCORD_BOT_ID || "").trim(), explicitDiscordProxy = (env.DISCORD_PROXY_URL || "").trim(), envProxyFallback = (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim(), proxyModeRaw = (env.DISCORD_PROXY_MODE || "").trim().toLowerCase(), explicitLower = explicitDiscordProxy.toLowerCase(), proxyMode = "static", proxyUrl = "";
+      proxyModeRaw === "system" || proxyModeRaw === "auto" || explicitLower === "system" || explicitLower === "auto" ? (proxyMode = process.platform === "win32" ? "system" : "static", proxyUrl = process.platform === "win32" ? "" : envProxyFallback) : proxyModeRaw === "direct" || proxyModeRaw === "none" || explicitLower === "direct" || explicitLower === "none" ? (proxyMode = "direct", proxyUrl = "") : proxyModeRaw === "static" ? (proxyMode = "static", proxyUrl = explicitDiscordProxy || envProxyFallback) : explicitDiscordProxy ? (proxyMode = "static", proxyUrl = explicitDiscordProxy) : process.platform === "win32" && !envProxyFallback ? (proxyMode = "system", proxyUrl = "") : (proxyMode = "static", proxyUrl = envProxyFallback);
+      let uploadModeRaw = (env.DISCORD_UPLOAD_MODE || "auto").trim().toLowerCase(), uploadMode = ["auto", "cloud", "multipart"].includes(uploadModeRaw) ? uploadModeRaw : "auto";
       return {
         rawInputEnv,
         reload: () => loadConfig2(rawInputEnv),
@@ -359,13 +363,19 @@ var require_config = __commonJS({
         token,
         tokenConfigured: token.length > 0,
         botUserId,
+        proxyMode,
         proxyUrl,
         insecureTls: parseBool(env.DISCORD_INSECURE_TLS, env.NODE_TLS_REJECT_UNAUTHORIZED === "0"),
         messageContentIntent: parseBool(env.DISCORD_MESSAGE_CONTENT_INTENT, !0),
         loginDisabled: parseBool(env.DISCORD_CHANNEL_DISABLE_LOGIN, !1),
         staticAccess: env.DISCORD_ACCESS_MODE === "static",
+        requirePinnedSession: parseBool(env.AGY_DISCORD_REQUIRE_PIN, !1),
         drainIntervalMs: parseInteger(env.AGY_DISCORD_DRAIN_INTERVAL_MS, 1e3),
         envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3e3),
+        networkWatchIntervalMs: Math.max(1e3, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5e3)),
+        sleepJumpThresholdMs: Math.max(1e4, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 3e4)),
+        winEventBridge: parseBool(env.AGY_DISCORD_WIN_EVENT_BRIDGE, process.platform === "win32"),
+        staleNoticeCooldownMs: Math.max(0, parseInteger(env.AGY_DISCORD_STALE_NOTICE_COOLDOWN_MS, 600 * 1e3)),
         restTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45e3)),
         restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
         transferTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 6e4)),
@@ -401,7 +411,13 @@ var require_queue = __commonJS({
       fs2.mkdirSync(dir, { recursive: !0, mode: 448 });
       let tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`, fd;
       try {
-        fs2.writeFileSync(tmp, content, { mode }), fd = fs2.openSync(tmp, "r"), fs2.fsyncSync(fd), fs2.closeSync(fd), fd = void 0, fs2.renameSync(tmp, filePath);
+        fd = fs2.openSync(tmp, "w", mode), fs2.writeFileSync(fd, content);
+        try {
+          fs2.fsyncSync(fd);
+        } catch (err) {
+          if (!["EPERM", "EINVAL", "EROFS"].includes(err?.code)) throw err;
+        }
+        fs2.closeSync(fd), fd = void 0, fs2.renameSync(tmp, filePath);
       } finally {
         if (fd !== void 0)
           try {
@@ -689,6 +705,19 @@ var require_session_route = __commonJS({
   "plugins/agy-discord-channel/src/session-route.js"(exports2, module2) {
     "use strict";
     var { execFile } = require("node:child_process"), crypto = require("node:crypto"), fs2 = require("node:fs"), os = require("node:os"), path2 = require("node:path"), UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    function writeJsonAtomic(filePath, value) {
+      fs2.mkdirSync(path2.dirname(filePath), { recursive: !0, mode: 448 });
+      let tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+      fs2.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}
+`, { mode: 384 }), fs2.renameSync(tmp, filePath);
+    }
+    function readJsonSafe(filePath) {
+      try {
+        return JSON.parse(fs2.readFileSync(filePath, "utf8"));
+      } catch {
+        return null;
+      }
+    }
     function readProcStat(pid, procRoot = "/proc") {
       try {
         let raw = fs2.readFileSync(path2.join(procRoot, String(pid), "stat"), "utf8"), closeIdx = raw.lastIndexOf(")");
@@ -762,6 +791,7 @@ var require_session_route = __commonJS({
         version: 2,
         generation: crypto.randomUUID(),
         mcpPid: process.pid,
+        mcpPpid: process.ppid || null,
         mcpStartTicks: myStat?.startTicks || "",
         ownerAgyPid: ownerAgy?.pid || null,
         ownerAgyStartTicks: ownerAgy?.startTicks || "",
@@ -778,9 +808,7 @@ var require_session_route = __commonJS({
         }
       } catch {
       }
-      let tmp = `${paths.receiverLockPath}.${process.pid}.${candidate.generation}.tmp`;
-      return fs2.writeFileSync(tmp, `${JSON.stringify(candidate, null, 2)}
-`, { mode: 384 }), fs2.renameSync(tmp, paths.receiverLockPath), { acquired: !0, holder: candidate, reclaimedStalePid };
+      return writeJsonAtomic(paths.receiverLockPath, candidate), { acquired: !0, holder: candidate, reclaimedStalePid };
     }
     function isCurrentReceiverLock(paths, expectedHolder, procRoot = "/proc") {
       if (!expectedHolder) return !1;
@@ -800,30 +828,147 @@ var require_session_route = __commonJS({
       }
       return !1;
     }
+    function getPinnedSessionPath(paths) {
+      return paths.pinnedSessionPath || path2.join(paths.sessionsDir, "pinned.json");
+    }
+    function getLsCredentialsPath(paths) {
+      return paths.lsCredentialsPath || path2.join(paths.sessionsDir, "ls-credentials.json");
+    }
+    function readLsCredentials(paths) {
+      let data = readJsonSafe(getLsCredentialsPath(paths));
+      return data && typeof data == "object" ? data : null;
+    }
+    function isStaleLsDeliveryError(errorMessage) {
+      let text = String(errorMessage || "");
+      return text ? /\bECONNREFUSED\b/i.test(text) || /connectex:.*actively refused/i.test(text) || /connection refused/i.test(text) || /dial tcp (?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(text) || /\b(?:401|403)\b/.test(text) || /unauthenticated|invalid csrf|csrf.*(?:invalid|mismatch|expired)/i.test(text) : !1;
+    }
+    function markLsCredentialsStale(paths, reason = "delivery_failed", options = {}) {
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths) || {}, failedAddress = String(options.lsAddress || "").trim(), observedLsPid = Number.isInteger(Number(options.lsPid)) && Number(options.lsPid) > 1 ? Number(options.lsPid) : existing.observedLsPid || null;
+      if (failedAddress && existing.lsAddress && existing.lsAddress !== failedAddress && existing.stale !== !0)
+        return { marked: !1, reason: "already_refreshed", currentAddress: existing.lsAddress };
+      if (existing.stale === !0 && existing.staleReason === reason && existing.observedLsPid === observedLsPid && (!failedAddress || existing.staleAddress === failedAddress))
+        return {
+          marked: !1,
+          reason: "already_stale",
+          staleAddress: existing.staleAddress || existing.lsAddress || failedAddress
+        };
+      let staleAddress = existing.lsAddress || existing.staleAddress || failedAddress || "", updated = {
+        ...existing,
+        stale: !0,
+        staleReason: String(reason || "delivery_failed"),
+        staleAt: (/* @__PURE__ */ new Date()).toISOString(),
+        staleAddress,
+        observedLsPid
+      };
+      return writeJsonAtomic(filePath, updated), { marked: !0, staleAddress, staleReason: updated.staleReason, observedLsPid };
+    }
+    function confirmLsCredentialsLive(paths, lsAddress, lsPid = null) {
+      let addr = String(lsAddress || "").trim();
+      if (!addr) return !1;
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths);
+      if (!existing || existing.lsAddress !== addr) return !1;
+      let normalizedPid = Number.isInteger(Number(lsPid)) && Number(lsPid) > 1 ? Number(lsPid) : null;
+      return existing.stale === !0 || normalizedPid !== null && existing.lsPid !== normalizedPid ? (writeJsonAtomic(filePath, {
+        ...existing,
+        stale: !1,
+        staleReason: null,
+        staleAt: null,
+        staleAddress: null,
+        lsPid: normalizedPid ?? existing.lsPid ?? null,
+        confirmedAt: (/* @__PURE__ */ new Date()).toISOString()
+      }), !0) : !1;
+    }
+    function reconcileLsParentProcess(paths, currentLsPid) {
+      let pid = Number(currentLsPid);
+      if (!Number.isInteger(pid) || pid <= 1)
+        return { changed: !1, reason: "no_parent_pid" };
+      let existing = readLsCredentials(paths);
+      if (!existing || !existing.lsAddress)
+        return { changed: !1, reason: "no_cached_credentials" };
+      let recordedPid = Number(existing.lsPid);
+      return Number.isInteger(recordedPid) && recordedPid > 1 && recordedPid !== pid ? (markLsCredentialsStale(paths, "ls_process_restarted", {
+        lsAddress: existing.lsAddress,
+        lsPid: pid
+      }), {
+        changed: !0,
+        previousLsPid: recordedPid,
+        currentLsPid: pid,
+        staleAddress: existing.lsAddress
+      }) : { changed: !1, previousLsPid: recordedPid || null, currentLsPid: pid };
+    }
+    function readPinnedSessionBinding2(paths) {
+      let data = readJsonSafe(getPinnedSessionPath(paths));
+      if (!data || typeof data != "object") return null;
+      if (data.unbound === !0)
+        return {
+          version: 1,
+          conversationId: null,
+          unbound: !0,
+          unboundAt: data.unboundAt || null
+        };
+      let convId = String(data.conversationId || "").trim();
+      return UUID_RE.test(convId) ? {
+        version: 1,
+        conversationId: convId,
+        unbound: !1,
+        pinnedAt: data.pinnedAt || null,
+        source: data.source || "manual",
+        note: data.note || ""
+      } : null;
+    }
+    function pinSessionBinding2(paths, conversationId, options = {}) {
+      let convId = String(conversationId || "").trim();
+      if (!UUID_RE.test(convId))
+        throw new Error(`Invalid conversation_id (expected UUID): ${conversationId || "(empty)"}`);
+      let record = {
+        version: 1,
+        conversationId: convId,
+        unbound: !1,
+        pinnedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        source: String(options.source || "manual"),
+        note: String(options.note || "").slice(0, 200)
+      };
+      return writeJsonAtomic(getPinnedSessionPath(paths), record), record;
+    }
+    function unpinSessionBinding2(paths, options = {}) {
+      let filePath = getPinnedSessionPath(paths);
+      if (options.clear === !0) {
+        try {
+          fs2.rmSync(filePath, { force: !0 });
+        } catch {
+        }
+        return { cleared: !0, unbound: !1 };
+      }
+      let record = {
+        version: 1,
+        conversationId: null,
+        unbound: !0,
+        unboundAt: (/* @__PURE__ */ new Date()).toISOString(),
+        source: String(options.source || "manual")
+      };
+      return writeJsonAtomic(filePath, record), record;
+    }
     function recordHookSessionBind2(paths, hookPayload = {}, env = process.env, procRoot = "/proc") {
       let conversationId = String(
         hookPayload?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || ""
       ).trim();
       if (!UUID_RE.test(conversationId))
         return { recorded: !1, reason: "missing_conversation_id" };
-      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), prior = null;
-      if (ownerAgy?.pid)
-        try {
-          let existing = JSON.parse(
-            fs2.readFileSync(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), "utf8")
-          );
-          existing && (!ownerAgy.startTicks || !existing.agyStartTicks || existing.agyStartTicks === ownerAgy.startTicks) && (prior = existing);
-        } catch {
-        }
+      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), envHasFreshLs = !!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN), cachedLs = readLsCredentials(paths), cachedLsIsStale = !envHasFreshLs && cachedLs?.stale === !0, prior = null;
+      if (ownerAgy?.pid) {
+        let existing = readJsonSafe(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`));
+        existing && (!ownerAgy.startTicks || !existing.agyStartTicks || existing.agyStartTicks === ownerAgy.startTicks) && (prior = existing);
+      } else
+        prior = cachedLsIsStale ? null : cachedLs;
       let record = {
         conversationId,
         agyPid: ownerAgy?.pid || null,
         agyStartTicks: ownerAgy?.startTicks || "",
-        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || "",
-        lsAddress: env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
-        csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
-        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || "",
-        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || "",
+        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || cachedLs?.agentapiExe || "",
+        lsAddress: envHasFreshLs ? env.ANTIGRAVITY_LS_ADDRESS : cachedLsIsStale ? "" : env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
+        csrfToken: envHasFreshLs ? env.ANTIGRAVITY_CSRF_TOKEN : cachedLsIsStale ? "" : env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
+        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || cachedLs?.projectId || "",
+        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || cachedLs?.appDataDir || "",
         cwd: hookPayload?.cwd || process.cwd(),
         hookEventName: hookPayload?.hookEventName || "",
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -842,33 +987,99 @@ var require_session_route = __commonJS({
         }
       } catch {
       }
-      if (ownerAgy?.pid) {
-        let targetFile = path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), tmp = `${targetFile}.${process.pid}.tmp`;
-        fs2.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}
-`, { mode: 384 }), fs2.renameSync(tmp, targetFile);
-      }
-      let latestFile = path2.join(paths.sessionsDir, "latest.json"), tmpLatest = `${latestFile}.${process.pid}.tmp`;
-      return fs2.writeFileSync(tmpLatest, `${JSON.stringify(record, null, 2)}
-`, { mode: 384 }), fs2.renameSync(tmpLatest, latestFile), { recorded: !0, record };
+      if (ownerAgy?.pid && writeJsonAtomic(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), record), envHasFreshLs) {
+        let liveLsPid = null;
+        if (!ownerAgy?.pid) {
+          let lock = readJsonSafe(paths.receiverLockPath);
+          lock?.mcpPid && lock?.mcpPpid && isProcessAliveWithTicks(lock.mcpPid, lock.mcpStartTicks || "", procRoot) ? liveLsPid = Number(lock.mcpPpid) || null : cachedLs?.observedLsPid && (liveLsPid = Number(cachedLs.observedLsPid) || null);
+        }
+        writeJsonAtomic(getLsCredentialsPath(paths), {
+          lsAddress: record.lsAddress,
+          csrfToken: record.csrfToken,
+          projectId: record.projectId,
+          appDataDir: record.appDataDir,
+          agentapiExe: record.agentapiExe,
+          lsPid: liveLsPid,
+          stale: !1,
+          staleReason: null,
+          staleAt: null,
+          staleAddress: null,
+          updatedAt: record.updatedAt
+        });
+      } else record.lsAddress && record.csrfToken && !cachedLsIsStale && !cachedLs?.lsAddress && writeJsonAtomic(getLsCredentialsPath(paths), {
+        lsAddress: record.lsAddress,
+        csrfToken: record.csrfToken,
+        projectId: record.projectId,
+        appDataDir: record.appDataDir,
+        agentapiExe: record.agentapiExe,
+        stale: !1,
+        updatedAt: record.updatedAt
+      });
+      return writeJsonAtomic(path2.join(paths.sessionsDir, "latest.json"), record), {
+        recorded: !0,
+        record,
+        lsCredentialsStale: cachedLsIsStale,
+        staleReason: cachedLsIsStale ? cachedLs?.staleReason || "ls_credentials_stale" : null,
+        staleAddress: cachedLsIsStale ? cachedLs?.staleAddress || cachedLs?.lsAddress || "" : null
+      };
     }
-    function readJsonSafe(filePath) {
+    function parseWindowsBatchWrapper(batPath) {
+      if (!batPath || !fs2.existsSync(batPath)) return null;
+      let text = "";
       try {
-        return JSON.parse(fs2.readFileSync(filePath, "utf8"));
+        text = fs2.readFileSync(batPath, "utf8");
       } catch {
         return null;
       }
+      for (let rawLine of text.split(/\r?\n/)) {
+        let line = rawLine.trim();
+        if (!line) continue;
+        let lower = line.toLowerCase();
+        if (lower.startsWith("@echo") || lower.startsWith("echo ") || lower.startsWith("rem ") || line.startsWith("::"))
+          continue;
+        let quoted = /^"([^"]+\.exe)"(?:\s+(.*?))?\s+%\*\s*$/i.exec(line), unquoted = quoted ? null : /^([^\s"]+\.exe)(?:\s+(.*?))?\s+%\*\s*$/i.exec(line), m = quoted || unquoted;
+        if (!m) continue;
+        let exePath = m[1], extraRaw = (m[2] || "").trim(), subcommandPrefix = extraRaw ? extraRaw.split(/\s+/).filter(Boolean) : [];
+        if (fs2.existsSync(exePath))
+          return { bin: exePath, subcommandPrefix, isBatch: !1, unwrappedFrom: batPath };
+      }
+      return null;
     }
-    function resolveDefaultAgentapiBin(env = process.env) {
-      if (env.ANTIGRAVITY_AGENTAPI_EXE && fs2.existsSync(env.ANTIGRAVITY_AGENTAPI_EXE))
-        return { bin: env.ANTIGRAVITY_AGENTAPI_EXE, subcommandPrefix: ["agentapi"] };
-      let home = env.HOME || os.homedir(), wrapper = path2.join(home, ".gemini", "antigravity-cli", "bin", "agentapi");
-      if (fs2.existsSync(wrapper))
-        return { bin: wrapper, subcommandPrefix: [] };
-      let localAgy = path2.join(home, ".local", "bin", "agy");
-      return fs2.existsSync(localAgy) ? { bin: localAgy, subcommandPrefix: ["agentapi"] } : { bin: "agy", subcommandPrefix: ["agentapi"] };
+    function resolveDefaultAgentapiBin(env = process.env, platform = process.platform) {
+      let isWin = platform === "win32", home = env.HOME || env.USERPROFILE || os.homedir(), geminiHome = env.GEMINI_HOME || path2.join(home, ".gemini");
+      if (env.ANTIGRAVITY_AGENTAPI_EXE && fs2.existsSync(env.ANTIGRAVITY_AGENTAPI_EXE)) {
+        let exe = env.ANTIGRAVITY_AGENTAPI_EXE;
+        if (/\.(?:bat|cmd)$/i.test(exe)) {
+          let unwrapped = parseWindowsBatchWrapper(exe);
+          return unwrapped || { bin: exe, subcommandPrefix: [], isBatch: !0 };
+        }
+        return { bin: exe, subcommandPrefix: ["agentapi"], isBatch: !1 };
+      }
+      let candidates = isWin ? [
+        { p: path2.join(geminiHome, "antigravity", "bin", "agentapi.bat"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity", "bin", "agentapi.exe"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity-ide", "bin", "agentapi.bat"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity-ide", "bin", "agentapi.exe"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity-cli", "bin", "agentapi.bat"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity-cli", "bin", "agentapi.exe"), prefix: [] }
+      ] : [
+        { p: path2.join(geminiHome, "antigravity-cli", "bin", "agentapi"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity", "bin", "agentapi"), prefix: [] },
+        { p: path2.join(geminiHome, "antigravity-ide", "bin", "agentapi"), prefix: [] },
+        { p: path2.join(home, ".local", "bin", "agy"), prefix: ["agentapi"] }
+      ];
+      for (let cand of candidates)
+        if (fs2.existsSync(cand.p)) {
+          if (/\.(?:bat|cmd)$/i.test(cand.p)) {
+            let unwrapped = parseWindowsBatchWrapper(cand.p);
+            return unwrapped || { bin: cand.p, subcommandPrefix: cand.prefix, isBatch: !0 };
+          }
+          return { bin: cand.p, subcommandPrefix: cand.prefix, isBatch: !1 };
+        }
+      return { bin: "agy", subcommandPrefix: ["agentapi"], isBatch: !1 };
     }
     function resolveSessionRoute(config, ownerAgy = null, procRoot = "/proc") {
-      let { paths, env } = config, hookRecord = null;
+      let { paths, env } = config, hookRecord = null, pinned = ownerAgy?.pid ? null : readPinnedSessionBinding2(paths), lsCreds = readJsonSafe(getLsCredentialsPath(paths));
       if (ownerAgy?.pid) {
         let candidate = readJsonSafe(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`));
         candidate && (!ownerAgy.startTicks || !candidate.agyStartTicks || candidate.agyStartTicks === ownerAgy.startTicks) && (hookRecord = candidate);
@@ -876,29 +1087,72 @@ var require_session_route = __commonJS({
         let latest = readJsonSafe(path2.join(paths.sessionsDir, "latest.json"));
         latest && (!latest.agyPid || isProcessAliveWithTicks(latest.agyPid, latest.agyStartTicks, procRoot)) && (hookRecord = latest);
       }
-      let fdConvId = ownerAgy?.pid ? discoverConversationFromProcFd(ownerAgy.pid, procRoot) : "", conversationId = fdConvId || hookRecord?.conversationId || (UUID_RE.test(env.ANTIGRAVITY_CONVERSATION_ID || "") ? env.ANTIGRAVITY_CONVERSATION_ID : ""), lsAddress = env.ANTIGRAVITY_LS_ADDRESS || hookRecord?.lsAddress || "", csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || hookRecord?.csrfToken || "", projectId = env.ANTIGRAVITY_PROJECT_ID || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
+      if (!ownerAgy?.pid && pinned?.unbound === !0)
+        return {
+          ready: !1,
+          reason: "session_unbound",
+          bindingMode: "pinned_unbound",
+          pinnedConversationId: null,
+          ownerAgyPid: null,
+          lsAddressPresent: !!(env.ANTIGRAVITY_LS_ADDRESS || lsCreds?.lsAddress || hookRecord?.lsAddress)
+        };
+      let fdConvId = ownerAgy?.pid ? discoverConversationFromProcFd(ownerAgy.pid, procRoot) : "", envConvId = UUID_RE.test(env.ANTIGRAVITY_CONVERSATION_ID || "") ? env.ANTIGRAVITY_CONVERSATION_ID : "", conversationId = "", conversationSource = "", bindingMode = "";
+      if (ownerAgy?.pid)
+        bindingMode = "agy_cli_proc", fdConvId ? (conversationId = fdConvId, conversationSource = "proc_presence_fd") : hookRecord?.conversationId ? (conversationId = hookRecord.conversationId, conversationSource = "session_hook") : envConvId && (conversationId = envConvId, conversationSource = "env");
+      else if (pinned?.conversationId)
+        bindingMode = "pinned_session", conversationId = pinned.conversationId, conversationSource = "pinned_session";
+      else {
+        if (config.requirePinnedSession)
+          return {
+            ready: !1,
+            reason: "waiting_for_session_pin",
+            bindingMode: "require_pin",
+            pinnedConversationId: null,
+            ownerAgyPid: null,
+            lsAddressPresent: !!(env.ANTIGRAVITY_LS_ADDRESS || lsCreds?.lsAddress || hookRecord?.lsAddress)
+          };
+        envConvId ? (bindingMode = "env", conversationId = envConvId, conversationSource = "env") : hookRecord?.conversationId && (bindingMode = "session_hook_latest", conversationId = hookRecord.conversationId, conversationSource = "session_hook");
+      }
+      let lsCredsStale = !!!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN) && lsCreds?.stale === !0, lsAddress = env.ANTIGRAVITY_LS_ADDRESS || (lsCredsStale ? "" : lsCreds?.lsAddress || hookRecord?.lsAddress || ""), csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || (lsCredsStale ? "" : lsCreds?.csrfToken || hookRecord?.csrfToken || ""), projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
         ...env,
         ...exeOverride ? { ANTIGRAVITY_AGENTAPI_EXE: exeOverride } : {}
       });
-      return conversationId ? !lsAddress || !csrfToken ? {
+      return conversationId ? lsCredsStale ? {
+        ready: !1,
+        reason: "ls_credentials_stale",
+        staleReason: lsCreds?.staleReason || "ls_credentials_stale",
+        staleAddress: lsCreds?.staleAddress || lsCreds?.lsAddress || null,
+        staleAt: lsCreds?.staleAt || null,
+        bindingMode,
+        pinnedConversationId: pinned?.conversationId || null,
+        conversationId,
+        ownerAgyPid: ownerAgy?.pid || null
+      } : !lsAddress || !csrfToken ? {
         ready: !1,
         reason: "waiting_for_ls_credentials",
+        bindingMode,
+        pinnedConversationId: pinned?.conversationId || null,
         conversationId,
         ownerAgyPid: ownerAgy?.pid || null
       } : {
         ready: !0,
+        bindingMode,
+        pinnedConversationId: pinned?.conversationId || null,
         conversationId,
-        conversationSource: fdConvId ? "proc_presence_fd" : hookRecord?.conversationId ? "session_hook" : "env",
+        conversationSource,
         ownerAgyPid: ownerAgy?.pid || hookRecord?.agyPid || null,
         lsAddress,
         csrfToken,
         projectId,
         appDataDir,
         agentapiBin: agentapiSpec.bin,
-        agentapiPrefix: agentapiSpec.subcommandPrefix
+        agentapiPrefix: agentapiSpec.subcommandPrefix,
+        agentapiIsBatch: !!agentapiSpec.isBatch
       } : {
         ready: !1,
         reason: "waiting_for_conversation_id",
+        bindingMode: bindingMode || "uninitialized",
+        pinnedConversationId: pinned?.conversationId || null,
         ownerAgyPid: ownerAgy?.pid || null,
         lsAddressPresent: !!lsAddress
       };
@@ -906,7 +1160,7 @@ var require_session_route = __commonJS({
     function deliverToAgySession(route, title, content, deps = {}) {
       if (!route || !route.ready)
         return Promise.reject(new Error(route?.reason || "session_route_not_ready"));
-      let execFileImpl = deps.execFile || execFile, args = [
+      let execFileImpl = deps.execFile || execFile, baseArgs = [
         ...route.agentapiPrefix,
         "send-message",
         `--title=${title}`,
@@ -918,10 +1172,10 @@ var require_session_route = __commonJS({
         ANTIGRAVITY_CSRF_TOKEN: route.csrfToken,
         ...route.projectId ? { ANTIGRAVITY_PROJECT_ID: route.projectId } : {},
         ...route.appDataDir ? { ANTIGRAVITY_APP_DATA_DIR: route.appDataDir } : {}
-      };
+      }, useBatchShell = !!route.agentapiIsBatch && !deps.execFile, bin = useBatchShell ? process.env.ComSpec || "cmd.exe" : route.agentapiBin, args = useBatchShell ? ["/d", "/s", "/c", route.agentapiBin, ...baseArgs] : baseArgs;
       return new Promise((resolve, reject) => {
         execFileImpl(
-          route.agentapiBin,
+          bin,
           args,
           { env: childEnv, encoding: "utf8", timeout: 1e4, maxBuffer: 1024 * 1024 },
           (err, stdout, stderr) => {
@@ -941,15 +1195,25 @@ var require_session_route = __commonJS({
     }
     module2.exports = {
       acquireReceiverLock,
+      confirmLsCredentialsLive,
       deliverToAgySession,
       discoverConversationFromProcFd,
       findAncestorAgyProcess,
       isCurrentReceiverLock,
       isProcessAliveWithTicks,
+      isStaleLsDeliveryError,
+      markLsCredentialsStale,
+      parseWindowsBatchWrapper,
+      pinSessionBinding: pinSessionBinding2,
+      readLsCredentials,
+      readPinnedSessionBinding: readPinnedSessionBinding2,
       readProcStat,
+      reconcileLsParentProcess,
       recordHookSessionBind: recordHookSessionBind2,
       releaseReceiverLock,
-      resolveSessionRoute
+      resolveDefaultAgentapiBin,
+      resolveSessionRoute,
+      unpinSessionBinding: unpinSessionBinding2
     };
   }
 });
@@ -960,11 +1224,17 @@ var fs = require("node:fs"), path = require("node:path"), {
   denyPairingCode,
   loadAccessState,
   saveAccessState
-} = require_access(), { loadConfig, saveEnvKey } = require_config(), { readQueueStatus } = require_queue(), { recordHookSessionBind } = require_session_route();
+} = require_access(), { loadConfig, saveEnvKey } = require_config(), { readQueueStatus } = require_queue(), {
+  pinSessionBinding,
+  readPinnedSessionBinding,
+  recordHookSessionBind,
+  unpinSessionBinding
+} = require_session_route();
 function maskToken(token) {
   return token ? token.length <= 10 ? "****" : `${token.slice(0, 6)}...${token.slice(-4)}` : "(not set)";
 }
 function readStdinSync() {
+  if (process.stdin.isTTY) return "";
   try {
     return fs.readFileSync(0, "utf8");
   } catch {
@@ -1032,8 +1302,8 @@ ${quoted}`);
   return banners;
 }
 function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.resolve(__dirname, "..")) {
-  let config = loadConfig(env), bindRes = recordHookSessionBind(config.paths, payload, env), injectSteps = [], eventName = String(payload?.hookEventName || "");
-  if (eventName === "PreInvocation" && payload?.transcriptPath) {
+  let config = loadConfig(env), bindRes = recordHookSessionBind(config.paths, payload, env), injectSteps = [], eventName = String(payload?.hookEventName || ""), hookConvId = String(payload?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || "").trim(), pinned = readPinnedSessionBinding(config.paths), isPinnedMismatch = !bindRes.record?.agyPid && pinned && (pinned.unbound === !0 || pinned.conversationId && hookConvId && pinned.conversationId !== hookConvId);
+  if (eventName === "PreInvocation" && payload?.transcriptPath && !isPinnedMismatch) {
     let banners = extractNewDiscordBanners(payload.transcriptPath, config.paths.tuiEchoStatePath);
     banners.length > 0 && injectSteps.push({
       systemMessage: {
@@ -1046,20 +1316,21 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
       }
     });
   }
-  if ((eventName === "SessionStart" || eventName === "PreInvocation") && bindRes.recorded && (!bindRes.record?.lsAddress || !bindRes.record?.csrfToken)) {
-    let bindHelper = path.join(pluginRoot, "bin", "agy-discord");
+  let isFirstInvocationOfTurn = eventName === "SessionStart" || payload?.invocationNum === void 0 || Number(payload.invocationNum) === 0, lsCredentialsMissingOrStale = !bindRes.record?.lsAddress || !bindRes.record?.csrfToken || bindRes.lsCredentialsStale === !0;
+  if ((eventName === "SessionStart" || eventName === "PreInvocation") && bindRes.recorded && !isPinnedMismatch && isFirstInvocationOfTurn && lsCredentialsMissingOrStale) {
+    let bindCmd = process.platform === "win32" ? `node "${path.join(pluginRoot, "runtime", "cli.cjs")}" bind-hook --no-stdin` : `${path.join(pluginRoot, "bin", "agy-discord")} bind-hook </dev/null`, detail = bindRes.lsCredentialsStale ? `[agy-discord-channel] Cached Language Server credentials are stale (${bindRes.staleReason || "ls_restarted"}${bindRes.staleAddress ? `, previous address: ${bindRes.staleAddress}` : ""}) \u2014 Antigravity Language Server likely restarted (e.g. after VPN/network switch) and inbound Discord delivery is paused. Run \`${bindCmd}\` once via \`run_command\` in this turn to refresh LS credentials and immediately drain queued Discord messages.` : `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session (inbound Discord push delivery is waiting). Run \`${bindCmd}\` once via \`run_command\` in this turn to bind LS credentials.`;
     injectSteps.push({
       systemMessage: {
-        systemMessage: `[agy-discord-channel] Language Server credentials are not bound yet for this agy session (inbound Discord push delivery is waiting). Run \`${bindHelper} bind-hook </dev/null\` once via \`run_command\` in this turn to bind LS credentials.`
+        systemMessage: detail
       }
     });
   }
   return injectSteps.length > 0 ? { injectSteps } : {};
 }
-function runBindHook(env = process.env) {
+function runBindHook(env = process.env, args = []) {
   let out = {};
   try {
-    let raw = readStdinSync().trim(), payload = raw ? JSON.parse(raw) : {}, pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, "..");
+    let raw = Array.isArray(args) && args.includes("--no-stdin") ? "" : readStdinSync().trim(), payload = raw ? JSON.parse(raw) : {}, pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, "..");
     out = buildHookResponse(payload, env, pluginRoot);
   } catch {
   }
@@ -1229,7 +1500,34 @@ function handleConfigureCommand(config, subArgs) {
 `);
     return;
   }
-  saveEnvKey(config.paths.envFile, "DISCORD_BOT_TOKEN", first.trim()), flags.botId && saveEnvKey(config.paths.envFile, "DISCORD_BOT_USER_ID", flags.botId.trim()), flags.proxy && saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", flags.proxy.trim());
+  if (first === "proxy") {
+    let target = String(positional[1] || flags.proxy || "").trim();
+    if (!target)
+      throw new Error("Usage: agy-discord configure proxy <URL|system|direct|clear>");
+    let lower = target.toLowerCase();
+    if (lower === "clear") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", ""), process.stdout.write(`Cleared DISCORD_PROXY_URL / DISCORD_PROXY_MODE in ${config.paths.envFile}.
+`);
+      return;
+    }
+    if (lower === "system" || lower === "auto") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "system"), process.stdout.write(`Set DISCORD_PROXY_MODE=system in ${config.paths.envFile} (auto-tracks Windows system proxy).
+`);
+      return;
+    }
+    if (lower === "direct" || lower === "none") {
+      saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "direct"), process.stdout.write(`Set DISCORD_PROXY_MODE=direct in ${config.paths.envFile}.
+`);
+      return;
+    }
+    saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", target), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "static"), process.stdout.write(`Set DISCORD_PROXY_URL=${target} (static) in ${config.paths.envFile}.
+`);
+    return;
+  }
+  if (saveEnvKey(config.paths.envFile, "DISCORD_BOT_TOKEN", first.trim()), flags.botId && saveEnvKey(config.paths.envFile, "DISCORD_BOT_USER_ID", flags.botId.trim()), flags.proxy) {
+    let p = flags.proxy.trim(), pl = p.toLowerCase();
+    pl === "system" || pl === "auto" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "system")) : pl === "direct" || pl === "none" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "direct")) : pl === "clear" ? (saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", ""), saveEnvKey(config.paths.envFile, "DISCORD_PROXY_MODE", "")) : saveEnvKey(config.paths.envFile, "DISCORD_PROXY_URL", p);
+  }
   let updated = loadConfig();
   process.stdout.write(
     `Saved token (${maskToken(updated.token)}) to ${updated.paths.envFile} (mode 0600).
@@ -1282,8 +1580,9 @@ function printHelp() {
       "",
       "Commands:",
       "  status | doctor                            Show bot, session binding, queue, and access status",
-      "  configure [<bot_token>|clear] [--bot-id X] [--proxy URL]",
+      "  configure [<bot_token>|clear] [--bot-id X] [--proxy URL|system|direct|clear]",
       "                                             Save or clear DISCORD_BOT_TOKEN in state .env",
+      "  configure proxy <URL|system|direct|clear>  Switch static proxy, Windows dynamic system proxy, or direct mode",
       "  access [status]                            Show access policy",
       "  access pair <code>                         Approve a 6-char DM pairing code",
       "  access deny <code>                         Reject a pending pairing code",
@@ -1296,6 +1595,8 @@ function printHelp() {
       "  access set <key> <value>",
       "  import-access --from <access.json> [--bot-id <id>] [--role-id <id>]",
       "                                             Import team allowlist & channels from Claude/Codex access.json",
+      "  bind-session [<conversation_id>]           Pin this bot instance (1 Bot = 1 Main Session) to a conversation UUID",
+      "  unbind-session [--clear]                   Pause/unpin inbound Discord delivery for this bot instance",
       "  bind-hook                                  Internal SessionStart/PreInvocation hook handler",
       "",
       "Environment:",
@@ -1309,7 +1610,7 @@ function printHelp() {
 function main(argv = process.argv.slice(2)) {
   let cmd = argv[0] || "status";
   if (cmd === "bind-hook") {
-    runBindHook(process.env);
+    runBindHook(process.env, argv.slice(1));
     return;
   }
   if (cmd === "-h" || cmd === "--help" || cmd === "help") {
@@ -1332,6 +1633,18 @@ function main(argv = process.argv.slice(2)) {
   }
   if (cmd === "import-access") {
     handleImportAccess(config, argv.slice(1));
+    return;
+  }
+  if (cmd === "bind-session") {
+    let convId = argv[1] || process.env.ANTIGRAVITY_CONVERSATION_ID || "", pinned = pinSessionBinding(config.paths, convId, { source: "cli_bind_session" });
+    process.stdout.write(`${JSON.stringify(pinned, null, 2)}
+`);
+    return;
+  }
+  if (cmd === "unbind-session") {
+    let clear = argv.includes("--clear"), res = unpinSessionBinding(config.paths, { source: "cli_unbind_session", clear });
+    process.stdout.write(`${JSON.stringify(res, null, 2)}
+`);
     return;
   }
   throw new Error(`Unknown command: ${cmd}. Run \`agy-discord --help\`.`);

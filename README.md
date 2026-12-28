@@ -6,7 +6,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D22.15.0-brightgreen.svg)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-Session-bound Discord bot channel plugin for **Google Antigravity CLI (`agy`)**, bringing the **1 local console session = 1 Discord bot** workflow from Claude Code's Discord plugin and [`zhshgmail/codex-discord-channel`](https://github.com/zhshgmail/codex-discord-channel) natively to Antigravity.
+Session-bound Discord bot channel plugin for **Google Antigravity CLI (`agy`) and Antigravity App (Windows / macOS / Linux)**, bringing the **1 Bot = 1 Main Agent Session** workflow from Claude Code's Discord plugin and [`zhshgmail/codex-discord-channel`](https://github.com/zhshgmail/codex-discord-channel) natively to Antigravity.
 
 ---
 
@@ -102,6 +102,19 @@ alias agy-bot='~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord-inst
 
 > **Manual Launch Note:** If you launch plain `agy --dangerously-skip-permissions` without `agy-discord-instance` and `discord_status` reports `sessionRoute.reason === "waiting_for_ls_credentials"`, have the agent run `~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord bind-hook </dev/null` once via `run_command`.
 
+### 5. Using in Antigravity Desktop App (Windows / macOS / Linux)
+
+The plugin runs cross-platform via `node ./runtime/mcp-server.cjs` and `node ./runtime/cli.cjs` (no Bash dependency on Windows; `agentapi.bat` is automatically unwrapped to native `language_server.exe` via `execFile` to preserve multiline Unicode without `cmd.exe` escaping issues).
+
+Because Antigravity Desktop App can hold multiple conversation tabs simultaneously, it preserves the exact same **1 Bot = 1 Main Agent Brain** philosophy (all DMs, channels, and threads route into **one** pinned main conversation so cross-thread context stays unified) via explicit session pinning:
+
+1. Copy `plugins/agy-discord-channel` to `%USERPROFILE%\.gemini\config\plugins\agy-discord-channel` and configure your token (`--proxy system` tracks Windows Internet Settings `ProxyEnable`/`ProxyServer` automatically across corporate LAN, VPN, direct home Wi-Fi, and Hibernate/Sleep wake-ups with zero App restart):
+   ```powershell
+   node "$env:USERPROFILE\.gemini\config\plugins\agy-discord-channel\runtime\cli.cjs" configure "<DISCORD_BOT_TOKEN>" --bot-id "<DISCORD_BOT_USER_ID>" --proxy system
+   ```
+2. Open the single Antigravity App conversation that should act as this bot's main brain, and ask the agent to call `discord_bind_session` (writes `sessions/pinned.json`). Unrelated App tabs and subagents can no longer hijack inbound Discord messages or receive Discord TUI banners, while App restarts automatically refresh rotated Language Server credentials in `sessions/ls-credentials.json`.
+3. To pause inbound delivery without disconnecting the bot, call `discord_unbind_session`; to move the bot's main brain to another conversation later, call `discord_bind_session` from that conversation. Set `AGY_DISCORD_REQUIRE_PIN=1` to require an explicit pin before any App-mode inbound push.
+
 ---
 
 ## Uploading & Downloading Attachments
@@ -154,6 +167,8 @@ Each downloaded file is written atomically (`0600`) with its sanitized original 
 | `edit_message` | `chat_id`, `message_id`, `text` | Edit a message previously sent by this bot (e.g., live progress updates). |
 | `create_thread` | `chat_id`, `name`, `message_id?` | Create a new Discord discussion thread in an allowlisted channel or anchored to `message_id`. |
 | `discord_status` | *(none)* | Inspect gateway connection health, memory/cache usage, `sessionRoute` binding, queue depth, and access summary. |
+| `discord_bind_session` | `conversation_id?`, `note?` | Pin this bot instance (`1 Bot = 1 Main Session`) to the current or specified Antigravity conversation UUID so unrelated App tabs/subagents cannot hijack inbound messages. |
+| `discord_unbind_session` | `clear?` | Pause/unpin inbound push delivery for this bot instance without disconnecting the gateway or dropping queued messages. |
 
 ---
 
@@ -174,6 +189,8 @@ agy-discord access group add <channel_id> [--no-mention] [--allow-bots] [--allow
 agy-discord access group rm <channel_id>                   # Disable a guild channel
 agy-discord access set <ackReaction|replyToMode|textChunkLimit|chunkMode|mentionPatterns> <value>
 agy-discord import-access --from <access.json> [--bot-id ID] [--role-id ID]
+agy-discord bind-session [<conversation_id>]               # Pin 1 Bot = 1 Main Session (Antigravity App)
+agy-discord unbind-session [--clear]                       # Pause/unpin inbound delivery
 ```
 
 ### Optional Environment Variables
@@ -182,11 +199,13 @@ agy-discord import-access --from <access.json> [--bot-id ID] [--role-id ID]
 | :--- | :--- | :--- |
 | `DISCORD_INSTANCE` | `default` | Selects `~/.gemini/channels/discord/<instance>` state directory. |
 | `DISCORD_STATE_DIR` | *(derived)* | Explicit state directory override. |
-| `DISCORD_PROXY_URL` | *(unset)* | HTTP/HTTPS proxy URL (falls back to `HTTPS_PROXY` / `HTTP_PROXY`). |
+| `DISCORD_PROXY_URL` | *(unset)* | HTTP/HTTPS proxy URL (falls back to `HTTPS_PROXY` / `HTTP_PROXY`), or `system` / `direct`. |
+| `DISCORD_PROXY_MODE` | `auto` | On Windows (`win32`), `system` dynamically tracks Registry `ProxyEnable`/`ProxyServer` and hot-reconnects on VPN/network switches or Hibernate/Sleep wake-ups (Linux/WSL stays static). |
 | `DISCORD_REST_TIMEOUT_MS` | `45000` | Per-attempt Discord REST API timeout in milliseconds. |
 | `DISCORD_REST_RETRIES` | `2` | Discord REST retry count on transient timeout/5xx errors. |
 | `DISCORD_TRANSFER_TIMEOUT_MS` | `60000` | Per-attempt timeout (ms) for attachment `PUT` uploads and CDN `GET` downloads. |
 | `DISCORD_UPLOAD_MODE` | `auto` | `auto` (2-step Cloud Attachments with multipart fallback), `cloud`, or `multipart`. |
+| `AGY_DISCORD_REQUIRE_PIN` | `false` | When `true`/`1`, blocks inbound App-mode push until `discord_bind_session` is explicitly called. |
 
 ---
 

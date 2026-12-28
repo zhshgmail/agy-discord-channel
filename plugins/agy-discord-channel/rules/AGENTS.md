@@ -2,7 +2,10 @@
 
 This Antigravity CLI session is bound to a single Discord bot instance via the `agy-discord-channel` plugin. Messages sent to this bot from **any allowlisted DM, guild channel, or thread** are delivered asynchronously into this session as `<SYSTEM_MESSAGE>` notifications containing `<channel source="discord" ...>` blocks.
 
-* **Session Binding Check:** If `discord_status` ever reports `sessionRoute.reason === "waiting_for_ls_credentials"`, run `~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord bind-hook </dev/null` once via `run_command` to capture the session's Language Server credentials for inbound push delivery.
+* **Session Binding Check (CLI & Antigravity App):**
+  * One Discord bot instance represents **one Main Agent brain**: all allowlisted DMs, guild channels, and threads route into that single bound Main Session for cross-thread context synthesis.
+  * In **Antigravity App (Windows/macOS/Linux multi-tab UI)**, call `discord_bind_session` inside your chosen Main Conversation to pin this bot instance (preventing unrelated tabs or subagents from hijacking inbound Discord messages); call `discord_bind_session` in a new conversation anytime to hand over, or `discord_unbind_session` to pause inbound push.
+  * If `discord_status` ever reports `sessionRoute.reason === "waiting_for_ls_credentials"` or `"ls_credentials_stale"`, run `node "<PLUGIN_ROOT>/runtime/cli.cjs" bind-hook --no-stdin` (or `~/.gemini/config/plugins/agy-discord-channel/bin/agy-discord bind-hook </dev/null` on Linux/macOS) once via `run_command` to capture/refresh the session's Language Server credentials.
 
 ## 1. Replying & Multi-Thread Routing
 
