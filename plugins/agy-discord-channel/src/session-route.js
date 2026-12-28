@@ -121,6 +121,7 @@ function acquireReceiverLock(paths, ownerAgy = null, procRoot = '/proc') {
     version: 2,
     generation: crypto.randomUUID(),
     mcpPid: process.pid,
+    mcpPpid: process.ppid || null,
     mcpStartTicks: myStat?.startTicks || '',
     ownerAgyPid: ownerAgy?.pid || null,
     ownerAgyStartTicks: ownerAgy?.startTicks || '',
@@ -178,6 +179,117 @@ function getPinnedSessionPath(paths) {
 
 function getLsCredentialsPath(paths) {
   return paths.lsCredentialsPath || path.join(paths.sessionsDir, 'ls-credentials.json');
+}
+
+function readLsCredentials(paths) {
+  const data = readJsonSafe(getLsCredentialsPath(paths));
+  return data && typeof data === 'object' ? data : null;
+}
+
+function isStaleLsDeliveryError(errorMessage) {
+  const text = String(errorMessage || '');
+  if (!text) return false;
+  return (
+    /\bECONNREFUSED\b/i.test(text) ||
+    /connectex:.*actively refused/i.test(text) ||
+    /connection refused/i.test(text) ||
+    /dial tcp (?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(text) ||
+    /\b(?:401|403)\b/.test(text) ||
+    /unauthenticated|invalid csrf|csrf.*(?:invalid|mismatch|expired)/i.test(text)
+  );
+}
+
+function markLsCredentialsStale(paths, reason = 'delivery_failed', options = {}) {
+  const filePath = getLsCredentialsPath(paths);
+  const existing = readLsCredentials(paths) || {};
+  const failedAddress = String(options.lsAddress || '').trim();
+  const observedLsPid =
+    Number.isInteger(Number(options.lsPid)) && Number(options.lsPid) > 1
+      ? Number(options.lsPid)
+      : existing.observedLsPid || null;
+
+  // Avoid clobbering credentials that were concurrently refreshed to a new LS address
+  if (
+    failedAddress &&
+    existing.lsAddress &&
+    existing.lsAddress !== failedAddress &&
+    existing.stale !== true
+  ) {
+    return { marked: false, reason: 'already_refreshed', currentAddress: existing.lsAddress };
+  }
+
+  if (
+    existing.stale === true &&
+    existing.staleReason === reason &&
+    existing.observedLsPid === observedLsPid &&
+    (!failedAddress || existing.staleAddress === failedAddress)
+  ) {
+    return {
+      marked: false,
+      reason: 'already_stale',
+      staleAddress: existing.staleAddress || existing.lsAddress || failedAddress,
+    };
+  }
+
+  const staleAddress = existing.lsAddress || existing.staleAddress || failedAddress || '';
+  const updated = {
+    ...existing,
+    stale: true,
+    staleReason: String(reason || 'delivery_failed'),
+    staleAt: new Date().toISOString(),
+    staleAddress,
+    observedLsPid,
+  };
+  writeJsonAtomic(filePath, updated);
+  return { marked: true, staleAddress, staleReason: updated.staleReason, observedLsPid };
+}
+
+function confirmLsCredentialsLive(paths, lsAddress, lsPid = null) {
+  const addr = String(lsAddress || '').trim();
+  if (!addr) return false;
+  const filePath = getLsCredentialsPath(paths);
+  const existing = readLsCredentials(paths);
+  if (!existing || existing.lsAddress !== addr) return false;
+  const normalizedPid = Number.isInteger(Number(lsPid)) && Number(lsPid) > 1 ? Number(lsPid) : null;
+  const needsUpdate =
+    existing.stale === true ||
+    (normalizedPid !== null && existing.lsPid !== normalizedPid);
+  if (!needsUpdate) return false;
+  writeJsonAtomic(filePath, {
+    ...existing,
+    stale: false,
+    staleReason: null,
+    staleAt: null,
+    staleAddress: null,
+    lsPid: normalizedPid ?? existing.lsPid ?? null,
+    confirmedAt: new Date().toISOString(),
+  });
+  return true;
+}
+
+function reconcileLsParentProcess(paths, currentLsPid) {
+  const pid = Number(currentLsPid);
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return { changed: false, reason: 'no_parent_pid' };
+  }
+  const existing = readLsCredentials(paths);
+  if (!existing || !existing.lsAddress) {
+    return { changed: false, reason: 'no_cached_credentials' };
+  }
+  const recordedPid = Number(existing.lsPid);
+  if (Number.isInteger(recordedPid) && recordedPid > 1 && recordedPid !== pid) {
+    markLsCredentialsStale(paths, 'ls_process_restarted', {
+      lsAddress: existing.lsAddress,
+      lsPid: pid,
+    });
+    return {
+      changed: true,
+      previousLsPid: recordedPid,
+      currentLsPid: pid,
+      staleAddress: existing.lsAddress,
+    };
+  }
+  return { changed: false, previousLsPid: recordedPid || null, currentLsPid: pid };
 }
 
 function readPinnedSessionBinding(paths) {
@@ -248,6 +360,10 @@ function recordHookSessionBind(paths, hookPayload = {}, env = process.env, procR
   }
 
   const ownerAgy = findAncestorAgyProcess(process.ppid, procRoot);
+  const envHasFreshLs = Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
+  const cachedLs = readLsCredentials(paths);
+  const cachedLsIsStale = !envHasFreshLs && cachedLs?.stale === true;
+
   let prior = null;
   if (ownerAgy?.pid) {
     const existing = readJsonSafe(path.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`));
@@ -260,18 +376,26 @@ function recordHookSessionBind(paths, hookPayload = {}, env = process.env, procR
       prior = existing;
     }
   } else {
-    prior = readJsonSafe(getLsCredentialsPath(paths));
+    prior = cachedLsIsStale ? null : cachedLs;
   }
 
   const record = {
     conversationId,
     agyPid: ownerAgy?.pid || null,
     agyStartTicks: ownerAgy?.startTicks || '',
-    agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || '',
-    lsAddress: env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || '',
-    csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || '',
-    projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || '',
-    appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || '',
+    agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || cachedLs?.agentapiExe || '',
+    lsAddress: envHasFreshLs
+      ? env.ANTIGRAVITY_LS_ADDRESS
+      : cachedLsIsStale
+        ? ''
+        : env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || '',
+    csrfToken: envHasFreshLs
+      ? env.ANTIGRAVITY_CSRF_TOKEN
+      : cachedLsIsStale
+        ? ''
+        : env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || '',
+    projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || cachedLs?.projectId || '',
+    appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || cachedLs?.appDataDir || '',
     cwd: hookPayload?.cwd || process.cwd(),
     hookEventName: hookPayload?.hookEventName || '',
     updatedAt: new Date().toISOString(),
@@ -299,20 +423,54 @@ function recordHookSessionBind(paths, hookPayload = {}, env = process.env, procR
   }
 
   // Always keep shared LS credentials fresh (survives App restarts without overwriting pinned.json)
-  if (record.lsAddress && record.csrfToken) {
+  if (envHasFreshLs) {
+    let liveLsPid = null;
+    if (!ownerAgy?.pid) {
+      const lock = readJsonSafe(paths.receiverLockPath);
+      if (
+        lock?.mcpPid &&
+        lock?.mcpPpid &&
+        isProcessAliveWithTicks(lock.mcpPid, lock.mcpStartTicks || '', procRoot)
+      ) {
+        liveLsPid = Number(lock.mcpPpid) || null;
+      } else if (cachedLs?.observedLsPid) {
+        liveLsPid = Number(cachedLs.observedLsPid) || null;
+      }
+    }
     writeJsonAtomic(getLsCredentialsPath(paths), {
       lsAddress: record.lsAddress,
       csrfToken: record.csrfToken,
       projectId: record.projectId,
       appDataDir: record.appDataDir,
       agentapiExe: record.agentapiExe,
+      lsPid: liveLsPid,
+      stale: false,
+      staleReason: null,
+      staleAt: null,
+      staleAddress: null,
+      updatedAt: record.updatedAt,
+    });
+  } else if (record.lsAddress && record.csrfToken && !cachedLsIsStale && !cachedLs?.lsAddress) {
+    writeJsonAtomic(getLsCredentialsPath(paths), {
+      lsAddress: record.lsAddress,
+      csrfToken: record.csrfToken,
+      projectId: record.projectId,
+      appDataDir: record.appDataDir,
+      agentapiExe: record.agentapiExe,
+      stale: false,
       updatedAt: record.updatedAt,
     });
   }
 
   writeJsonAtomic(path.join(paths.sessionsDir, 'latest.json'), record);
 
-  return { recorded: true, record };
+  return {
+    recorded: true,
+    record,
+    lsCredentialsStale: cachedLsIsStale,
+    staleReason: cachedLsIsStale ? cachedLs?.staleReason || 'ls_credentials_stale' : null,
+    staleAddress: cachedLsIsStale ? cachedLs?.staleAddress || cachedLs?.lsAddress || '' : null,
+  };
 }
 
 function parseWindowsBatchWrapper(batPath) {
@@ -470,8 +628,10 @@ function resolveSessionRoute(config, ownerAgy = null, procRoot = '/proc') {
     conversationSource = 'session_hook';
   }
 
-  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS || lsCreds?.lsAddress || hookRecord?.lsAddress || '';
-  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || lsCreds?.csrfToken || hookRecord?.csrfToken || '';
+  const envHasLs = Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
+  const lsCredsStale = !envHasLs && lsCreds?.stale === true;
+  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS || (lsCredsStale ? '' : lsCreds?.lsAddress || hookRecord?.lsAddress || '');
+  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || (lsCredsStale ? '' : lsCreds?.csrfToken || hookRecord?.csrfToken || '');
   const projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || '';
   const appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || '';
   const exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || '';
@@ -489,6 +649,19 @@ function resolveSessionRoute(config, ownerAgy = null, procRoot = '/proc') {
       pinnedConversationId: pinned?.conversationId || null,
       ownerAgyPid: ownerAgy?.pid || null,
       lsAddressPresent: Boolean(lsAddress),
+    };
+  }
+  if (lsCredsStale) {
+    return {
+      ready: false,
+      reason: 'ls_credentials_stale',
+      staleReason: lsCreds?.staleReason || 'ls_credentials_stale',
+      staleAddress: lsCreds?.staleAddress || lsCreds?.lsAddress || null,
+      staleAt: lsCreds?.staleAt || null,
+      bindingMode,
+      pinnedConversationId: pinned?.conversationId || null,
+      conversationId,
+      ownerAgyPid: ownerAgy?.pid || null,
     };
   }
   if (!lsAddress || !csrfToken) {
@@ -569,15 +742,20 @@ function deliverToAgySession(route, title, content, deps = {}) {
 
 module.exports = {
   acquireReceiverLock,
+  confirmLsCredentialsLive,
   deliverToAgySession,
   discoverConversationFromProcFd,
   findAncestorAgyProcess,
   isCurrentReceiverLock,
   isProcessAliveWithTicks,
+  isStaleLsDeliveryError,
+  markLsCredentialsStale,
   parseWindowsBatchWrapper,
   pinSessionBinding,
+  readLsCredentials,
   readPinnedSessionBinding,
   readProcStat,
+  reconcileLsParentProcess,
   recordHookSessionBind,
   releaseReceiverLock,
   resolveDefaultAgentapiBin,

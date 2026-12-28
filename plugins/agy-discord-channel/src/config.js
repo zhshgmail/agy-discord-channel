@@ -152,6 +152,8 @@ function loadConfig(inputEnv = process.env) {
     envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3000),
     networkWatchIntervalMs: Math.max(1000, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5000)),
     sleepJumpThresholdMs: Math.max(10000, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 30000)),
+    winEventBridge: parseBool(env.AGY_DISCORD_WIN_EVENT_BRIDGE, process.platform === 'win32'),
+    staleNoticeCooldownMs: Math.max(0, parseInteger(env.AGY_DISCORD_STALE_NOTICE_COOLDOWN_MS, 10 * 60 * 1000)),
     restTimeoutMs: Math.max(5000, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45000)),
     restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
     transferTimeoutMs: Math.max(5000, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 60000)),

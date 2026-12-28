@@ -374,6 +374,8 @@ var require_config = __commonJS({
         envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3e3),
         networkWatchIntervalMs: Math.max(1e3, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5e3)),
         sleepJumpThresholdMs: Math.max(1e4, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 3e4)),
+        winEventBridge: parseBool(env.AGY_DISCORD_WIN_EVENT_BRIDGE, process.platform === "win32"),
+        staleNoticeCooldownMs: Math.max(0, parseInteger(env.AGY_DISCORD_STALE_NOTICE_COOLDOWN_MS, 600 * 1e3)),
         restTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45e3)),
         restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
         transferTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 6e4)),
@@ -789,6 +791,7 @@ var require_session_route = __commonJS({
         version: 2,
         generation: crypto.randomUUID(),
         mcpPid: process.pid,
+        mcpPpid: process.ppid || null,
         mcpStartTicks: myStat?.startTicks || "",
         ownerAgyPid: ownerAgy?.pid || null,
         ownerAgyStartTicks: ownerAgy?.startTicks || "",
@@ -830,6 +833,68 @@ var require_session_route = __commonJS({
     }
     function getLsCredentialsPath(paths) {
       return paths.lsCredentialsPath || path2.join(paths.sessionsDir, "ls-credentials.json");
+    }
+    function readLsCredentials(paths) {
+      let data = readJsonSafe(getLsCredentialsPath(paths));
+      return data && typeof data == "object" ? data : null;
+    }
+    function isStaleLsDeliveryError(errorMessage) {
+      let text = String(errorMessage || "");
+      return text ? /\bECONNREFUSED\b/i.test(text) || /connectex:.*actively refused/i.test(text) || /connection refused/i.test(text) || /dial tcp (?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(text) || /\b(?:401|403)\b/.test(text) || /unauthenticated|invalid csrf|csrf.*(?:invalid|mismatch|expired)/i.test(text) : !1;
+    }
+    function markLsCredentialsStale(paths, reason = "delivery_failed", options = {}) {
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths) || {}, failedAddress = String(options.lsAddress || "").trim(), observedLsPid = Number.isInteger(Number(options.lsPid)) && Number(options.lsPid) > 1 ? Number(options.lsPid) : existing.observedLsPid || null;
+      if (failedAddress && existing.lsAddress && existing.lsAddress !== failedAddress && existing.stale !== !0)
+        return { marked: !1, reason: "already_refreshed", currentAddress: existing.lsAddress };
+      if (existing.stale === !0 && existing.staleReason === reason && existing.observedLsPid === observedLsPid && (!failedAddress || existing.staleAddress === failedAddress))
+        return {
+          marked: !1,
+          reason: "already_stale",
+          staleAddress: existing.staleAddress || existing.lsAddress || failedAddress
+        };
+      let staleAddress = existing.lsAddress || existing.staleAddress || failedAddress || "", updated = {
+        ...existing,
+        stale: !0,
+        staleReason: String(reason || "delivery_failed"),
+        staleAt: (/* @__PURE__ */ new Date()).toISOString(),
+        staleAddress,
+        observedLsPid
+      };
+      return writeJsonAtomic(filePath, updated), { marked: !0, staleAddress, staleReason: updated.staleReason, observedLsPid };
+    }
+    function confirmLsCredentialsLive(paths, lsAddress, lsPid = null) {
+      let addr = String(lsAddress || "").trim();
+      if (!addr) return !1;
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths);
+      if (!existing || existing.lsAddress !== addr) return !1;
+      let normalizedPid = Number.isInteger(Number(lsPid)) && Number(lsPid) > 1 ? Number(lsPid) : null;
+      return existing.stale === !0 || normalizedPid !== null && existing.lsPid !== normalizedPid ? (writeJsonAtomic(filePath, {
+        ...existing,
+        stale: !1,
+        staleReason: null,
+        staleAt: null,
+        staleAddress: null,
+        lsPid: normalizedPid ?? existing.lsPid ?? null,
+        confirmedAt: (/* @__PURE__ */ new Date()).toISOString()
+      }), !0) : !1;
+    }
+    function reconcileLsParentProcess(paths, currentLsPid) {
+      let pid = Number(currentLsPid);
+      if (!Number.isInteger(pid) || pid <= 1)
+        return { changed: !1, reason: "no_parent_pid" };
+      let existing = readLsCredentials(paths);
+      if (!existing || !existing.lsAddress)
+        return { changed: !1, reason: "no_cached_credentials" };
+      let recordedPid = Number(existing.lsPid);
+      return Number.isInteger(recordedPid) && recordedPid > 1 && recordedPid !== pid ? (markLsCredentialsStale(paths, "ls_process_restarted", {
+        lsAddress: existing.lsAddress,
+        lsPid: pid
+      }), {
+        changed: !0,
+        previousLsPid: recordedPid,
+        currentLsPid: pid,
+        staleAddress: existing.lsAddress
+      }) : { changed: !1, previousLsPid: recordedPid || null, currentLsPid: pid };
     }
     function readPinnedSessionBinding2(paths) {
       let data = readJsonSafe(getPinnedSessionPath(paths));
@@ -889,21 +954,21 @@ var require_session_route = __commonJS({
       ).trim();
       if (!UUID_RE.test(conversationId))
         return { recorded: !1, reason: "missing_conversation_id" };
-      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), prior = null;
+      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), envHasFreshLs = !!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN), cachedLs = readLsCredentials(paths), cachedLsIsStale = !envHasFreshLs && cachedLs?.stale === !0, prior = null;
       if (ownerAgy?.pid) {
         let existing = readJsonSafe(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`));
         existing && (!ownerAgy.startTicks || !existing.agyStartTicks || existing.agyStartTicks === ownerAgy.startTicks) && (prior = existing);
       } else
-        prior = readJsonSafe(getLsCredentialsPath(paths));
+        prior = cachedLsIsStale ? null : cachedLs;
       let record = {
         conversationId,
         agyPid: ownerAgy?.pid || null,
         agyStartTicks: ownerAgy?.startTicks || "",
-        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || "",
-        lsAddress: env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
-        csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
-        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || "",
-        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || "",
+        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || cachedLs?.agentapiExe || "",
+        lsAddress: envHasFreshLs ? env.ANTIGRAVITY_LS_ADDRESS : cachedLsIsStale ? "" : env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
+        csrfToken: envHasFreshLs ? env.ANTIGRAVITY_CSRF_TOKEN : cachedLsIsStale ? "" : env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
+        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || cachedLs?.projectId || "",
+        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || cachedLs?.appDataDir || "",
         cwd: hookPayload?.cwd || process.cwd(),
         hookEventName: hookPayload?.hookEventName || "",
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -922,14 +987,41 @@ var require_session_route = __commonJS({
         }
       } catch {
       }
-      return ownerAgy?.pid && writeJsonAtomic(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), record), record.lsAddress && record.csrfToken && writeJsonAtomic(getLsCredentialsPath(paths), {
+      if (ownerAgy?.pid && writeJsonAtomic(path2.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), record), envHasFreshLs) {
+        let liveLsPid = null;
+        if (!ownerAgy?.pid) {
+          let lock = readJsonSafe(paths.receiverLockPath);
+          lock?.mcpPid && lock?.mcpPpid && isProcessAliveWithTicks(lock.mcpPid, lock.mcpStartTicks || "", procRoot) ? liveLsPid = Number(lock.mcpPpid) || null : cachedLs?.observedLsPid && (liveLsPid = Number(cachedLs.observedLsPid) || null);
+        }
+        writeJsonAtomic(getLsCredentialsPath(paths), {
+          lsAddress: record.lsAddress,
+          csrfToken: record.csrfToken,
+          projectId: record.projectId,
+          appDataDir: record.appDataDir,
+          agentapiExe: record.agentapiExe,
+          lsPid: liveLsPid,
+          stale: !1,
+          staleReason: null,
+          staleAt: null,
+          staleAddress: null,
+          updatedAt: record.updatedAt
+        });
+      } else record.lsAddress && record.csrfToken && !cachedLsIsStale && !cachedLs?.lsAddress && writeJsonAtomic(getLsCredentialsPath(paths), {
         lsAddress: record.lsAddress,
         csrfToken: record.csrfToken,
         projectId: record.projectId,
         appDataDir: record.appDataDir,
         agentapiExe: record.agentapiExe,
+        stale: !1,
         updatedAt: record.updatedAt
-      }), writeJsonAtomic(path2.join(paths.sessionsDir, "latest.json"), record), { recorded: !0, record };
+      });
+      return writeJsonAtomic(path2.join(paths.sessionsDir, "latest.json"), record), {
+        recorded: !0,
+        record,
+        lsCredentialsStale: cachedLsIsStale,
+        staleReason: cachedLsIsStale ? cachedLs?.staleReason || "ls_credentials_stale" : null,
+        staleAddress: cachedLsIsStale ? cachedLs?.staleAddress || cachedLs?.lsAddress || "" : null
+      };
     }
     function parseWindowsBatchWrapper(batPath) {
       if (!batPath || !fs2.existsSync(batPath)) return null;
@@ -1021,11 +1113,21 @@ var require_session_route = __commonJS({
           };
         envConvId ? (bindingMode = "env", conversationId = envConvId, conversationSource = "env") : hookRecord?.conversationId && (bindingMode = "session_hook_latest", conversationId = hookRecord.conversationId, conversationSource = "session_hook");
       }
-      let lsAddress = env.ANTIGRAVITY_LS_ADDRESS || lsCreds?.lsAddress || hookRecord?.lsAddress || "", csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || lsCreds?.csrfToken || hookRecord?.csrfToken || "", projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
+      let lsCredsStale = !!!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN) && lsCreds?.stale === !0, lsAddress = env.ANTIGRAVITY_LS_ADDRESS || (lsCredsStale ? "" : lsCreds?.lsAddress || hookRecord?.lsAddress || ""), csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || (lsCredsStale ? "" : lsCreds?.csrfToken || hookRecord?.csrfToken || ""), projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
         ...env,
         ...exeOverride ? { ANTIGRAVITY_AGENTAPI_EXE: exeOverride } : {}
       });
-      return conversationId ? !lsAddress || !csrfToken ? {
+      return conversationId ? lsCredsStale ? {
+        ready: !1,
+        reason: "ls_credentials_stale",
+        staleReason: lsCreds?.staleReason || "ls_credentials_stale",
+        staleAddress: lsCreds?.staleAddress || lsCreds?.lsAddress || null,
+        staleAt: lsCreds?.staleAt || null,
+        bindingMode,
+        pinnedConversationId: pinned?.conversationId || null,
+        conversationId,
+        ownerAgyPid: ownerAgy?.pid || null
+      } : !lsAddress || !csrfToken ? {
         ready: !1,
         reason: "waiting_for_ls_credentials",
         bindingMode,
@@ -1093,15 +1195,20 @@ var require_session_route = __commonJS({
     }
     module2.exports = {
       acquireReceiverLock,
+      confirmLsCredentialsLive,
       deliverToAgySession,
       discoverConversationFromProcFd,
       findAncestorAgyProcess,
       isCurrentReceiverLock,
       isProcessAliveWithTicks,
+      isStaleLsDeliveryError,
+      markLsCredentialsStale,
       parseWindowsBatchWrapper,
       pinSessionBinding: pinSessionBinding2,
+      readLsCredentials,
       readPinnedSessionBinding: readPinnedSessionBinding2,
       readProcStat,
+      reconcileLsParentProcess,
       recordHookSessionBind: recordHookSessionBind2,
       releaseReceiverLock,
       resolveDefaultAgentapiBin,
@@ -1127,6 +1234,7 @@ function maskToken(token) {
   return token ? token.length <= 10 ? "****" : `${token.slice(0, 6)}...${token.slice(-4)}` : "(not set)";
 }
 function readStdinSync() {
+  if (process.stdin.isTTY) return "";
   try {
     return fs.readFileSync(0, "utf8");
   } catch {
@@ -1208,20 +1316,21 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
       }
     });
   }
-  if ((eventName === "SessionStart" || eventName === "PreInvocation") && bindRes.recorded && !isPinnedMismatch && (!bindRes.record?.lsAddress || !bindRes.record?.csrfToken)) {
-    let bindCmd = process.platform === "win32" ? `node "${path.join(pluginRoot, "runtime", "cli.cjs")}" bind-hook` : `${path.join(pluginRoot, "bin", "agy-discord")} bind-hook </dev/null`;
+  let isFirstInvocationOfTurn = eventName === "SessionStart" || payload?.invocationNum === void 0 || Number(payload.invocationNum) === 0, lsCredentialsMissingOrStale = !bindRes.record?.lsAddress || !bindRes.record?.csrfToken || bindRes.lsCredentialsStale === !0;
+  if ((eventName === "SessionStart" || eventName === "PreInvocation") && bindRes.recorded && !isPinnedMismatch && isFirstInvocationOfTurn && lsCredentialsMissingOrStale) {
+    let bindCmd = process.platform === "win32" ? `node "${path.join(pluginRoot, "runtime", "cli.cjs")}" bind-hook --no-stdin` : `${path.join(pluginRoot, "bin", "agy-discord")} bind-hook </dev/null`, detail = bindRes.lsCredentialsStale ? `[agy-discord-channel] Cached Language Server credentials are stale (${bindRes.staleReason || "ls_restarted"}${bindRes.staleAddress ? `, previous address: ${bindRes.staleAddress}` : ""}) \u2014 Antigravity Language Server likely restarted (e.g. after VPN/network switch) and inbound Discord delivery is paused. Run \`${bindCmd}\` once via \`run_command\` in this turn to refresh LS credentials and immediately drain queued Discord messages.` : `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session (inbound Discord push delivery is waiting). Run \`${bindCmd}\` once via \`run_command\` in this turn to bind LS credentials.`;
     injectSteps.push({
       systemMessage: {
-        systemMessage: `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session (inbound Discord push delivery is waiting). Run \`${bindCmd}\` once via \`run_command\` in this turn to bind LS credentials.`
+        systemMessage: detail
       }
     });
   }
   return injectSteps.length > 0 ? { injectSteps } : {};
 }
-function runBindHook(env = process.env) {
+function runBindHook(env = process.env, args = []) {
   let out = {};
   try {
-    let raw = readStdinSync().trim(), payload = raw ? JSON.parse(raw) : {}, pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, "..");
+    let raw = Array.isArray(args) && args.includes("--no-stdin") ? "" : readStdinSync().trim(), payload = raw ? JSON.parse(raw) : {}, pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, "..");
     out = buildHookResponse(payload, env, pluginRoot);
   } catch {
   }
@@ -1501,7 +1610,7 @@ function printHelp() {
 function main(argv = process.argv.slice(2)) {
   let cmd = argv[0] || "status";
   if (cmd === "bind-hook") {
-    runBindHook(process.env);
+    runBindHook(process.env, argv.slice(1));
     return;
   }
   if (cmd === "-h" || cmd === "--help" || cmd === "help") {

@@ -10,7 +10,7 @@ const {
   lookupGuildPolicy,
 } = require('./access');
 const { loadConfig } = require('./config');
-const { resolveEffectiveProxy } = require('./network-env');
+const { createWindowsNetworkEventWatcher, resolveEffectiveProxy } = require('./network-env');
 const {
   checkReplyReceipt,
   enqueueInbound,
@@ -26,10 +26,14 @@ const {
 } = require('./queue');
 const {
   acquireReceiverLock,
+  confirmLsCredentialsLive,
   deliverToAgySession,
   findAncestorAgyProcess,
   isCurrentReceiverLock,
+  isStaleLsDeliveryError,
+  markLsCredentialsStale,
   pinSessionBinding,
+  reconcileLsParentProcess,
   releaseReceiverLock,
   resolveSessionRoute,
   unpinSessionBinding,
@@ -462,12 +466,20 @@ function normalizeDiscordJsMessage(msg, referencedMsg, botUserId, recentSentIds)
 function createDiscordService({ initialConfig, logger, deps = {} }) {
   let config = initialConfig || loadConfig();
   const ownerAgy = deps.ownerAgy !== undefined ? deps.ownerAgy : findAncestorAgyProcess();
+  const currentLsPid =
+    deps.currentLsPid !== undefined
+      ? deps.currentLsPid
+      : !ownerAgy?.pid && process.ppid > 1
+        ? process.ppid
+        : null;
   const dmChannelUsers = new Map();
   const recentSentIds = new Set();
+  const lastStaleNoticeAt = new Map();
 
   let client = null;
   let httpDispatcher = null;
   let myLockRecord = null;
+  let winEventWatcher = null;
   let gatewayState = {
     started: false,
     connected: false,
@@ -496,6 +508,10 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     activeProxyUrl: config.proxyUrl || '',
     activeProxySource: config.proxyUrl ? 'static_env' : 'uninitialized',
     dynamicProxy: config.proxyMode === 'system',
+    watchMode: config.proxyMode === 'system' ? 'poll_fallback' : 'static',
+    eventBridgeActive: false,
+    eventBridgeRegWatch: false,
+    lastOsEvent: null,
     reconnectCount: 0,
     lastReconnectReason: null,
     lastReconnectAt: null,
@@ -532,9 +548,13 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
         sessionRoute: {
           ready: route.ready,
           reason: route.reason || null,
+          staleReason: route.staleReason || null,
+          staleAddress: route.staleAddress || null,
+          staleAt: route.staleAt || null,
           conversationId: route.conversationId || null,
           conversationSource: route.conversationSource || null,
         },
+        network: networkState,
         queue,
       };
       writeFileAtomicDurable(
@@ -543,6 +563,41 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
         0o600,
       );
     } catch {}
+  }
+
+  async function maybeSendStaleLsNotice(item, staleReason) {
+    if (!item || item.authorIsBot || !client || !gatewayState.connected) return false;
+    const cooldownMs =
+      Number.isFinite(config.staleNoticeCooldownMs) ? config.staleNoticeCooldownMs : 10 * 60 * 1000;
+    if (cooldownMs <= 0) return false;
+    const channelId = String(item.channelId || '').trim();
+    if (!channelId) return false;
+    const now = nowFn();
+    const prev = lastStaleNoticeAt.get(channelId) || 0;
+    if (prev > 0 && now - prev < cooldownMs) return false;
+    lastStaleNoticeAt.set(channelId, now);
+
+    try {
+      const ch = await client.channels.fetch(channelId);
+      if (!ch || typeof ch.send !== 'function') return false;
+      const reasonTag = staleReason ? ` (${staleReason})` : '';
+      const sent = await ch.send(
+        `⏳ Your message is safely queued, but the local Antigravity Language Server restarted and its callback port/token expired${reasonTag}. ` +
+          `Send any message or trigger one turn in your Antigravity window to auto-refresh credentials and flush queued Discord messages immediately.`,
+      );
+      noteSent(sent?.id);
+      logger('INFO', 'Sent debounced stale-LS notice to Discord channel', {
+        channelId,
+        staleReason: staleReason || null,
+      });
+      return true;
+    } catch (err) {
+      logger('WARN', 'Failed to send stale-LS notice to Discord channel', {
+        channelId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
   }
 
   async function drainPendingQueue() {
@@ -554,11 +609,21 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
 
       const route = (deps.resolveSessionRoute || resolveSessionRoute)(config, ownerAgy);
       if (!route.ready) {
-        gatewayState.lastDrainError = route.reason || 'route_not_ready';
+        const nextErr = route.reason || 'route_not_ready';
+        const changed = gatewayState.lastDrainError !== nextErr;
+        gatewayState.lastDrainError = nextErr;
+        if (route.reason === 'ls_credentials_stale') {
+          await maybeSendStaleLsNotice(items[0], route.staleReason);
+        }
+        if (changed) writeHealthSnapshot();
         return;
       }
 
       const deliverFn = deps.deliverToAgySession || deliverToAgySession;
+      const isStaleErrFn = deps.isStaleLsDeliveryError || isStaleLsDeliveryError;
+      const markStaleFn = deps.markLsCredentialsStale || markLsCredentialsStale;
+      const confirmLiveFn = deps.confirmLsCredentialsLive || confirmLsCredentialsLive;
+
       for (const item of items) {
         if (shuttingDown || !verifyStillReceiver()) break;
         const where = item.channelName ? `#${item.channelName}` : item.channelId;
@@ -567,6 +632,8 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
         try {
           await deliverFn(route, title, envelope);
           markDelivered(config.paths, item.channelId, item.messageId, route.conversationId);
+          confirmLiveFn(config.paths, route.lsAddress, currentLsPid);
+          lastStaleNoticeAt.clear();
           gatewayState.lastDrainError = null;
           gatewayState.lastDeliveredAt = new Date().toISOString();
           logger('INFO', 'Delivered Discord message to AGY session', {
@@ -578,11 +645,26 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
           const msg = err instanceof Error ? err.message : String(err);
           gatewayState.lastDrainError = msg;
           markDeliveryAttemptError(config.paths, item.channelId, item.messageId, msg);
-          logger('WARN', 'Deferred Discord message delivery; will retry', {
-            channelId: item.channelId,
-            messageId: item.messageId,
-            error: msg,
-          });
+          if (isStaleErrFn(msg)) {
+            const staleRes = markStaleFn(config.paths, 'delivery_connection_refused', {
+              lsAddress: route.lsAddress,
+              lsPid: currentLsPid,
+            });
+            logger('WARN', 'Marked cached LS credentials stale after delivery failure', {
+              channelId: item.channelId,
+              messageId: item.messageId,
+              lsAddress: route.lsAddress || null,
+              marked: staleRes?.marked,
+              error: msg,
+            });
+            await maybeSendStaleLsNotice(item, 'delivery_connection_refused');
+          } else {
+            logger('WARN', 'Deferred Discord message delivery; will retry', {
+              channelId: item.channelId,
+              messageId: item.messageId,
+              error: msg,
+            });
+          }
           break;
         }
       }
@@ -761,7 +843,7 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
       }
 
       const resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy;
-      const resolvedProxy = await resolveProxyFn(config, deps);
+      const resolvedProxy = connectOpts.resolvedProxyOverride || (await resolveProxyFn(config, deps));
       const effectiveProxyUrl =
         resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== undefined
           ? resolvedProxy.proxyUrl
@@ -913,6 +995,121 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     }
   }
 
+  async function handleWindowsOsEvent(ev) {
+    if (!ev || shuttingDown) return { action: 'skipped' };
+    networkState.lastOsEvent = {
+      type: ev.type,
+      at: new Date(nowFn()).toISOString(),
+    };
+
+    const fresh = typeof config.reload === 'function' ? config.reload() : loadConfig();
+    config = fresh;
+    if (!fresh.tokenConfigured || fresh.loginDisabled) {
+      return { action: 'idle' };
+    }
+
+    const proxyOverride =
+      fresh.proxyMode === 'system' && ev.proxy
+        ? {
+            mode: 'system',
+            proxyUrl: ev.proxy.proxyUrl || '',
+            source: ev.proxy.source || (ev.proxy.proxyUrl ? 'windows_system_proxy' : 'windows_system_direct'),
+            dynamic: true,
+            rawProxyServer: ev.proxy.rawProxyServer || '',
+            autoConfigUrl: ev.proxy.autoConfigUrl || '',
+            error: null,
+          }
+        : null;
+
+    if (ev.type === 'power_resume') {
+      consecutiveLoginFailures = 0;
+      nextRetryAfter = 0;
+      logger('INFO', 'Received Windows OS power resume event; hot-reconnecting Discord gateway', {
+        nextProxy: proxyOverride ? proxyOverride.proxyUrl || '(direct)' : networkState.activeProxyUrl || '(direct)',
+      });
+      await tryConnectGateway({
+        forceReconnect: true,
+        reason: 'win_event_power_resume',
+        ...(proxyOverride ? { resolvedProxyOverride: proxyOverride } : {}),
+      });
+      return { action: 'reconnected', reason: 'win_event_power_resume' };
+    }
+
+    const proxyChanged =
+      Boolean(proxyOverride) && proxyOverride.proxyUrl !== networkState.activeProxyUrl;
+
+    if (ev.type === 'ready') {
+      if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Windows OS event bridge reported updated system proxy on ready; hot-reconnecting', {
+          from: networkState.activeProxyUrl || '(direct)',
+          to: proxyOverride.proxyUrl || '(direct)',
+        });
+        await tryConnectGateway({
+          forceReconnect: true,
+          reason: 'win_event_ready_proxy_sync',
+          resolvedProxyOverride: proxyOverride,
+        });
+        return { action: 'reconnected', reason: 'win_event_ready_proxy_sync', proxyUrl: proxyOverride.proxyUrl };
+      }
+      writeHealthSnapshot();
+      return { action: 'ready' };
+    }
+
+    if (ev.type === 'proxy_changed') {
+      if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Received Windows OS proxy change event; hot-reconnecting Discord gateway', {
+          from: networkState.activeProxyUrl || '(direct)',
+          to: proxyOverride.proxyUrl || '(direct)',
+          source: proxyOverride.source,
+        });
+        await tryConnectGateway({
+          forceReconnect: true,
+          reason: 'win_event_proxy_changed',
+          resolvedProxyOverride: proxyOverride,
+        });
+        return { action: 'reconnected', reason: 'win_event_proxy_changed', proxyUrl: proxyOverride.proxyUrl };
+      }
+      return { action: 'noop' };
+    }
+
+    if (ev.type === 'network_changed') {
+      if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Received Windows OS network change event with proxy update; hot-reconnecting', {
+          from: networkState.activeProxyUrl || '(direct)',
+          to: proxyOverride.proxyUrl || '(direct)',
+        });
+        await tryConnectGateway({
+          forceReconnect: true,
+          reason: 'win_event_network_proxy_changed',
+          resolvedProxyOverride: proxyOverride,
+        });
+        return { action: 'reconnected', reason: 'win_event_network_proxy_changed', proxyUrl: proxyOverride.proxyUrl };
+      }
+      if (!gatewayState.connected) {
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Received Windows OS network change event while disconnected; reconnecting', {
+          started: gatewayState.started,
+        });
+        await tryConnectGateway({
+          forceReconnect: gatewayState.started,
+          reason: 'win_event_network_changed',
+          ...(proxyOverride ? { resolvedProxyOverride: proxyOverride } : {}),
+        });
+        return { action: 'reconnected', reason: 'win_event_network_changed' };
+      }
+      return { action: 'noop' };
+    }
+
+    return { action: 'noop' };
+  }
+
   async function checkNetworkAndHealth() {
     if (shuttingDown || reconnectInFlight) return { action: 'skipped' };
 
@@ -928,38 +1125,45 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
       return { action: 'idle' };
     }
 
-    const resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy;
-    const resolvedProxy = await resolveProxyFn(fresh, deps);
+    const eventBridgeLive = Boolean(winEventWatcher && winEventWatcher.isActive());
 
-    // 1. Sleep / hibernate wake-up: tear down stale sockets & refresh network immediately
+    // 1. Sleep / hibernate wake-up (clock-jump safety net even when OS event bridge is active)
     if (sleepJumpMs > 0) {
       consecutiveLoginFailures = 0;
       nextRetryAfter = 0;
       logger('INFO', 'Detected system sleep/hibernate resume; reconnecting Discord gateway', {
         gapMs: sleepJumpMs,
-        nextProxy: resolvedProxy.proxyUrl || '(direct)',
+        eventBridgeLive,
       });
       await tryConnectGateway({ forceReconnect: true, reason: 'system_sleep_resume' });
       return { action: 'reconnected', reason: 'system_sleep_resume', gapMs: sleepJumpMs };
     }
 
-    // 2. Proxy change (Windows Registry ProxyEnable/ProxyServer toggle or live .env update)
-    const proxyChanged =
-      !resolvedProxy.error &&
-      resolvedProxy.proxyUrl !== null &&
-      resolvedProxy.proxyUrl !== undefined &&
-      resolvedProxy.proxyUrl !== networkState.activeProxyUrl;
+    // 2. Proxy change poll fallback (SKIPPED completely when Windows kernel event bridge is active!)
+    if (!eventBridgeLive) {
+      const resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy;
+      const resolvedProxy = await resolveProxyFn(fresh, deps);
+      const proxyChanged =
+        !resolvedProxy.error &&
+        resolvedProxy.proxyUrl !== null &&
+        resolvedProxy.proxyUrl !== undefined &&
+        resolvedProxy.proxyUrl !== networkState.activeProxyUrl;
 
-    if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
-      consecutiveLoginFailures = 0;
-      nextRetryAfter = 0;
-      logger('INFO', 'Detected proxy change; hot-reconnecting Discord gateway', {
-        from: networkState.activeProxyUrl || '(direct)',
-        to: resolvedProxy.proxyUrl || '(direct)',
-        source: resolvedProxy.source,
-      });
-      await tryConnectGateway({ forceReconnect: true, reason: 'proxy_changed' });
-      return { action: 'reconnected', reason: 'proxy_changed', proxyUrl: resolvedProxy.proxyUrl };
+      if (proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0)) {
+        consecutiveLoginFailures = 0;
+        nextRetryAfter = 0;
+        logger('INFO', 'Detected proxy change; hot-reconnecting Discord gateway', {
+          from: networkState.activeProxyUrl || '(direct)',
+          to: resolvedProxy.proxyUrl || '(direct)',
+          source: resolvedProxy.source,
+        });
+        await tryConnectGateway({
+          forceReconnect: true,
+          reason: 'proxy_changed',
+          resolvedProxyOverride: resolvedProxy,
+        });
+        return { action: 'reconnected', reason: 'proxy_changed', proxyUrl: resolvedProxy.proxyUrl };
+      }
     }
 
     // 3. Disconnected shard watchdog (stuck > 45s after NIC/VPN change)
@@ -982,7 +1186,46 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
 
   async function start() {
     lastWatchdogTickAt = nowFn();
+    if (!ownerAgy?.pid && currentLsPid) {
+      const recon = (deps.reconcileLsParentProcess || reconcileLsParentProcess)(
+        config.paths,
+        currentLsPid,
+      );
+      if (recon?.changed) {
+        logger(
+          'WARN',
+          'Detected Antigravity Language Server restart via parent PID change; marked cached LS credentials stale',
+          recon,
+        );
+      }
+    }
+
     await tryConnectGateway({ forceReconnect: false, reason: 'startup' });
+
+    const watcherFactory = deps.createWindowsNetworkEventWatcher || createWindowsNetworkEventWatcher;
+    if (config.winEventBridge !== false && !config.loginDisabled && typeof watcherFactory === 'function') {
+      winEventWatcher = watcherFactory({
+        logger,
+        deps,
+        onStatusChange: (st) => {
+          networkState.eventBridgeActive = Boolean(st?.active);
+          networkState.eventBridgeRegWatch = Boolean(st?.regWatch);
+          networkState.watchMode = st?.active
+            ? 'win32_kernel_events'
+            : config.proxyMode === 'system'
+              ? 'poll_fallback'
+              : 'static';
+          writeHealthSnapshot();
+        },
+        onEvent: (ev) => {
+          void handleWindowsOsEvent(ev);
+        },
+      });
+      if (winEventWatcher) {
+        winEventWatcher.start();
+      }
+    }
+
     drainTimer = setInterval(() => {
       void drainPendingQueue();
     }, Math.max(250, config.drainIntervalMs));
@@ -1017,6 +1260,13 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     if (envWatchTimer) clearInterval(envWatchTimer);
     if (networkWatchTimer) clearInterval(networkWatchTimer);
     if (approvalTimer) clearInterval(approvalTimer);
+    if (winEventWatcher) {
+      const w = winEventWatcher;
+      winEventWatcher = null;
+      try {
+        w.stop();
+      } catch {}
+    }
     releaseReceiverLock(config.paths, myLockRecord);
     myLockRecord = null;
     gatewayState.receiverOwned = false;
@@ -1496,6 +1746,9 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
       sessionRoute: {
         ready: route.ready,
         reason: route.reason || null,
+        staleReason: route.staleReason || null,
+        staleAddress: route.staleAddress || null,
+        staleAt: route.staleAt || null,
         bindingMode: route.bindingMode || null,
         pinnedConversationId: route.pinnedConversationId || null,
         conversationId: route.conversationId || null,
@@ -1524,6 +1777,7 @@ function createDiscordService({ initialConfig, logger, deps = {} }) {
     fetchMessages,
     getStatus,
     handleInboundMessage,
+    handleWindowsOsEvent,
     reactToMessage,
     sendReply,
     shutdown,

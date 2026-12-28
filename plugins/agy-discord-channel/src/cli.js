@@ -24,6 +24,7 @@ function maskToken(token) {
 }
 
 function readStdinSync() {
+  if (process.stdin.isTTY) return '';
   try {
     return fs.readFileSync(0, 'utf8');
   } catch {
@@ -158,22 +159,37 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
     }
   }
 
+  const isFirstInvocationOfTurn =
+    eventName === 'SessionStart' ||
+    payload?.invocationNum === undefined ||
+    Number(payload.invocationNum) === 0;
+  const lsCredentialsMissingOrStale =
+    !bindRes.record?.lsAddress ||
+    !bindRes.record?.csrfToken ||
+    bindRes.lsCredentialsStale === true;
+
   if (
     (eventName === 'SessionStart' || eventName === 'PreInvocation') &&
     bindRes.recorded &&
     !isPinnedMismatch &&
-    (!bindRes.record?.lsAddress || !bindRes.record?.csrfToken)
+    isFirstInvocationOfTurn &&
+    lsCredentialsMissingOrStale
   ) {
     const bindCmd =
       process.platform === 'win32'
-        ? `node "${path.join(pluginRoot, 'runtime', 'cli.cjs')}" bind-hook`
+        ? `node "${path.join(pluginRoot, 'runtime', 'cli.cjs')}" bind-hook --no-stdin`
         : `${path.join(pluginRoot, 'bin', 'agy-discord')} bind-hook </dev/null`;
+    const detail = bindRes.lsCredentialsStale
+      ? `[agy-discord-channel] Cached Language Server credentials are stale ` +
+        `(${bindRes.staleReason || 'ls_restarted'}${bindRes.staleAddress ? `, previous address: ${bindRes.staleAddress}` : ''}) — ` +
+        `Antigravity Language Server likely restarted (e.g. after VPN/network switch) and inbound Discord delivery is paused. ` +
+        `Run \`${bindCmd}\` once via \`run_command\` in this turn to refresh LS credentials and immediately drain queued Discord messages.`
+      : `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session ` +
+        `(inbound Discord push delivery is waiting). Run \`${bindCmd}\` ` +
+        `once via \`run_command\` in this turn to bind LS credentials.`;
     injectSteps.push({
       systemMessage: {
-        systemMessage:
-          `[agy-discord-channel] Language Server credentials are not bound yet for this Antigravity session ` +
-          `(inbound Discord push delivery is waiting). Run \`${bindCmd}\` ` +
-          `once via \`run_command\` in this turn to bind LS credentials.`,
+        systemMessage: detail,
       },
     });
   }
@@ -181,10 +197,10 @@ function buildHookResponse(payload = {}, env = process.env, pluginRoot = path.re
   return injectSteps.length > 0 ? { injectSteps } : {};
 }
 
-function runBindHook(env = process.env) {
+function runBindHook(env = process.env, args = []) {
   let out = {};
   try {
-    const raw = readStdinSync().trim();
+    const raw = Array.isArray(args) && args.includes('--no-stdin') ? '' : readStdinSync().trim();
     const payload = raw ? JSON.parse(raw) : {};
     const pluginRoot = env.PLUGIN_ROOT || path.resolve(__dirname, '..');
     out = buildHookResponse(payload, env, pluginRoot);
@@ -557,7 +573,7 @@ function printHelp() {
 function main(argv = process.argv.slice(2)) {
   const cmd = argv[0] || 'status';
   if (cmd === 'bind-hook') {
-    runBindHook(process.env);
+    runBindHook(process.env, argv.slice(1));
     return;
   }
   if (cmd === '-h' || cmd === '--help' || cmd === 'help') {

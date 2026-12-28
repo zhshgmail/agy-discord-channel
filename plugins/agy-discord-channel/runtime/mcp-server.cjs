@@ -187,6 +187,8 @@ var require_config = __commonJS({
         envPollIntervalMs: parseInteger(env.AGY_DISCORD_ENV_POLL_MS, 3e3),
         networkWatchIntervalMs: Math.max(1e3, parseInteger(env.AGY_DISCORD_NETWORK_WATCH_MS, 5e3)),
         sleepJumpThresholdMs: Math.max(1e4, parseInteger(env.AGY_DISCORD_SLEEP_JUMP_MS, 3e4)),
+        winEventBridge: parseBool(env.AGY_DISCORD_WIN_EVENT_BRIDGE, process.platform === "win32"),
+        staleNoticeCooldownMs: Math.max(0, parseInteger(env.AGY_DISCORD_STALE_NOTICE_COOLDOWN_MS, 600 * 1e3)),
         restTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_REST_TIMEOUT_MS, 45e3)),
         restRetries: Math.max(0, Math.min(parseInteger(env.DISCORD_REST_RETRIES, 2), 5)),
         transferTimeoutMs: Math.max(5e3, parseInteger(env.DISCORD_TRANSFER_TIMEOUT_MS, 6e4)),
@@ -424,7 +426,7 @@ var require_access = __commonJS({
 var require_network_env = __commonJS({
   "plugins/agy-discord-channel/src/network-env.js"(exports2, module2) {
     "use strict";
-    var { execFile } = require("node:child_process"), WIN_INET_SETTINGS_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    var { execFile, spawn } = require("node:child_process"), readline2 = require("node:readline"), WIN_INET_SETTINGS_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     function normalizeProxyUrl(raw) {
       let trimmed = String(raw || "").trim();
       return trimmed ? /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}` : "";
@@ -526,9 +528,317 @@ var require_network_env = __commonJS({
         error: null
       };
     }
+    function normalizeWindowsBridgeProxy(rawProxy) {
+      if (!rawProxy || typeof rawProxy != "object")
+        return {
+          supported: !0,
+          enabled: !1,
+          proxyUrl: "",
+          rawProxyServer: "",
+          autoConfigUrl: "",
+          source: "windows_system_direct"
+        };
+      let enabled = !!rawProxy.enabled, rawProxyServer = String(rawProxy.rawProxyServer || "").trim(), autoConfigUrl = String(rawProxy.autoConfigUrl || "").trim(), proxyUrl = enabled ? parseWindowsProxyServer(rawProxyServer) : "";
+      return {
+        supported: !0,
+        enabled,
+        proxyUrl,
+        rawProxyServer,
+        autoConfigUrl,
+        source: proxyUrl ? "windows_system_proxy" : "windows_system_direct"
+      };
+    }
+    function parseWindowsBridgeEventLine(line) {
+      let trimmed = String(line || "").trim();
+      if (!trimmed || !trimmed.startsWith("{")) return null;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+      let type = String(parsed?.type || "").trim();
+      return ["ready", "proxy_changed", "network_changed", "power_resume"].includes(type) ? {
+        type,
+        regWatch: parsed.regWatch === void 0 ? !0 : !!parsed.regWatch,
+        proxy: normalizeWindowsBridgeProxy(parsed.proxy),
+        ts: Date.now()
+      } : null;
+    }
+    function buildWindowsEventBridgeScript(parentPid, options = {}) {
+      let safeParentPid = Number.isInteger(Number(parentPid)) && Number(parentPid) > 0 ? Number(parentPid) : 0, regDebounceMs = Math.max(50, Math.min(Number(options.regDebounceMs) || 150, 5e3)), netDebounceMs = Math.max(100, Math.min(Number(options.netDebounceMs) || 1200, 1e4)), powerDebounceMs = Math.max(100, Math.min(Number(options.powerDebounceMs) || 1500, 1e4)), maxRunMs = Number.isInteger(Number(options.maxRunMs)) && Number(options.maxRunMs) > 0 ? Number(options.maxRunMs) : -1;
+      return [
+        "$ErrorActionPreference = 'Stop'",
+        "$code = @'",
+        "using System;",
+        "using System.Diagnostics;",
+        "using System.Net.NetworkInformation;",
+        "using System.Runtime.InteropServices;",
+        "using System.Threading;",
+        "using Microsoft.Win32;",
+        "",
+        "public static class AgyWinNetBridge {",
+        '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]',
+        "  static extern int RegOpenKeyEx(IntPtr hKey, string subKey, int ulOptions, int samDesired, out IntPtr hkResult);",
+        '  [DllImport("advapi32.dll")]',
+        "  static extern int RegNotifyChangeKeyValue(IntPtr hKey, bool bWatchSubtree, int dwNotifyFilter, IntPtr hEvent, bool fAsynchronous);",
+        '  [DllImport("advapi32.dll")]',
+        "  static extern int RegCloseKey(IntPtr hKey);",
+        "",
+        "  static readonly IntPtr HKEY_CURRENT_USER = new IntPtr(unchecked((int)0x80000001));",
+        "  const int KEY_NOTIFY = 0x0010;",
+        "  const int REG_NOTIFY_CHANGE_LAST_SET = 0x00000004;",
+        '  const string INET_SUBKEY = @"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";',
+        "",
+        "  static string EscapeJson(string s) {",
+        '    if (string.IsNullOrEmpty(s)) return "";',
+        '    return s.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"").Replace("\\r", "\\\\r").Replace("\\n", "\\\\n").Replace("\\t", "\\\\t");',
+        "  }",
+        "",
+        "  static string ReadProxyJson() {",
+        "    try {",
+        "      using (var k = Registry.CurrentUser.OpenSubKey(INET_SUBKEY, false)) {",
+        '        if (k == null) return "{\\"enabled\\":false,\\"rawProxyServer\\":\\"\\",\\"autoConfigUrl\\":\\"\\"}";',
+        '        object en = k.GetValue("ProxyEnable", 0);',
+        "        int enabledInt = 0;",
+        "        if (en is int) enabledInt = (int)en;",
+        "        else if (en != null) int.TryParse(en.ToString(), out enabledInt);",
+        '        string server = k.GetValue("ProxyServer", "") as string ?? "";',
+        '        string pac = k.GetValue("AutoConfigURL", "") as string ?? "";',
+        '        return "{\\"enabled\\":" + (enabledInt == 1 ? "true" : "false") + ",\\"rawProxyServer\\":\\"" + EscapeJson(server) + "\\",\\"autoConfigUrl\\":\\"" + EscapeJson(pac) + "\\"}";',
+        "      }",
+        "    } catch {",
+        '      return "{\\"enabled\\":false,\\"rawProxyServer\\":\\"\\",\\"autoConfigUrl\\":\\"\\"}";',
+        "    }",
+        "  }",
+        "",
+        "  static void Emit(string type, bool? regWatch) {",
+        '    string extra = regWatch.HasValue ? (",\\"regWatch\\":" + (regWatch.Value ? "true" : "false")) : "";',
+        '    Console.WriteLine("{\\"type\\":\\"" + type + "\\"" + extra + ",\\"proxy\\":" + ReadProxyJson() + "}");',
+        "    Console.Out.Flush();",
+        "  }",
+        "",
+        "  public static void Run(int parentPid, int regDebounceMs, int netDebounceMs, int powerDebounceMs, int maxRunMs) {",
+        "    IntPtr hKey = IntPtr.Zero;",
+        "    int rc = RegOpenKeyEx(HKEY_CURRENT_USER, INET_SUBKEY, 0, KEY_NOTIFY, out hKey);",
+        "    var stopEvent = new ManualResetEvent(false);",
+        "    var regEvent = new AutoResetEvent(false);",
+        "    var netEvent = new AutoResetEvent(false);",
+        "    var pwrEvent = new AutoResetEvent(false);",
+        "",
+        "    NetworkAddressChangedEventHandler onAddr = (s, e) => netEvent.Set();",
+        "    NetworkAvailabilityChangedEventHandler onAvail = (s, e) => netEvent.Set();",
+        "    PowerModeChangedEventHandler onPwr = (s, e) => { if (e.Mode == PowerModes.Resume) pwrEvent.Set(); };",
+        "",
+        "    NetworkChange.NetworkAddressChanged += onAddr;",
+        "    NetworkChange.NetworkAvailabilityChanged += onAvail;",
+        "    SystemEvents.PowerModeChanged += onPwr;",
+        "",
+        "    Process parent = null;",
+        "    if (parentPid > 0) {",
+        "      try {",
+        "        parent = Process.GetProcessById(parentPid);",
+        "        parent.EnableRaisingEvents = true;",
+        "        parent.Exited += (s, e) => stopEvent.Set();",
+        "        if (parent.HasExited) stopEvent.Set();",
+        "      } catch { stopEvent.Set(); }",
+        "    }",
+        "",
+        "    var stdinThread = new Thread(() => {",
+        "      try { while (Console.In.ReadLine() != null) {} } catch {}",
+        "      stopEvent.Set();",
+        "    });",
+        "    stdinThread.IsBackground = true;",
+        "    stdinThread.Start();",
+        "",
+        "    bool regWatchOk = false;",
+        "    if (rc == 0 && hKey != IntPtr.Zero) {",
+        "      regWatchOk = RegNotifyChangeKeyValue(hKey, false, REG_NOTIFY_CHANGE_LAST_SET, regEvent.SafeWaitHandle.DangerousGetHandle(), true) == 0;",
+        "    }",
+        "",
+        '    Emit("ready", regWatchOk);',
+        "    var handles = new WaitHandle[] { stopEvent, regEvent, netEvent, pwrEvent };",
+        "    var sw = Stopwatch.StartNew();",
+        "",
+        "    try {",
+        "      while (!stopEvent.WaitOne(0)) {",
+        "        int waitMs = Timeout.Infinite;",
+        "        if (maxRunMs > 0) {",
+        "          int remaining = maxRunMs - (int)sw.ElapsedMilliseconds;",
+        "          if (remaining <= 0) break;",
+        "          waitMs = remaining;",
+        "        }",
+        "        int idx = WaitHandle.WaitAny(handles, waitMs);",
+        "        if (idx == 0 || idx == WaitHandle.WaitTimeout) break;",
+        "        if (idx == 1) {",
+        "          if (regWatchOk) {",
+        "            RegNotifyChangeKeyValue(hKey, false, REG_NOTIFY_CHANGE_LAST_SET, regEvent.SafeWaitHandle.DangerousGetHandle(), true);",
+        "          }",
+        "          if (stopEvent.WaitOne(regDebounceMs)) break;",
+        "          if (regEvent.WaitOne(0) && regWatchOk) {",
+        "            RegNotifyChangeKeyValue(hKey, false, REG_NOTIFY_CHANGE_LAST_SET, regEvent.SafeWaitHandle.DangerousGetHandle(), true);",
+        "          }",
+        '          Emit("proxy_changed", null);',
+        "        } else if (idx == 2) {",
+        "          if (stopEvent.WaitOne(netDebounceMs)) break;",
+        "          netEvent.Reset();",
+        '          Emit("network_changed", null);',
+        "        } else if (idx == 3) {",
+        "          if (stopEvent.WaitOne(powerDebounceMs)) break;",
+        "          pwrEvent.Reset();",
+        '          Emit("power_resume", null);',
+        "        }",
+        "      }",
+        "    } catch {} finally {",
+        "      NetworkChange.NetworkAddressChanged -= onAddr;",
+        "      NetworkChange.NetworkAvailabilityChanged -= onAvail;",
+        "      SystemEvents.PowerModeChanged -= onPwr;",
+        "      if (hKey != IntPtr.Zero) RegCloseKey(hKey);",
+        "      if (parent != null) parent.Dispose();",
+        "    }",
+        "  }",
+        "}",
+        "'@",
+        "Add-Type -TypeDefinition $code -Language CSharp",
+        `[AgyWinNetBridge]::Run(${safeParentPid}, ${regDebounceMs}, ${netDebounceMs}, ${powerDebounceMs}, ${maxRunMs})`
+      ].join(`
+`);
+    }
+    function createWindowsNetworkEventWatcher(options = {}) {
+      let deps = options.deps || {};
+      if ((deps.platform || process.platform) !== "win32") return null;
+      let spawnImpl = deps.spawn || spawn, logger = typeof options.logger == "function" ? options.logger : () => {
+      }, onEvent = typeof options.onEvent == "function" ? options.onEvent : () => {
+      }, onStatusChange = typeof options.onStatusChange == "function" ? options.onStatusChange : () => {
+      }, child = null, rl = null, active = !1, regWatch = !1, stopped = !1, restartAttempts = 0, restartTimer = null, lastError = null, lastEvent = null;
+      function clearRestartTimer() {
+        restartTimer && (clearTimeout(restartTimer), restartTimer = null);
+      }
+      function scheduleRestart() {
+        if (stopped || restartTimer) return;
+        restartAttempts += 1;
+        let delayMs = Math.min(6e4, 5e3 * 2 ** Math.min(restartAttempts - 1, 3));
+        restartTimer = setTimeout(() => {
+          restartTimer = null, stopped || launch();
+        }, delayMs), typeof restartTimer.unref == "function" && restartTimer.unref();
+      }
+      function launch() {
+        if (stopped || child) return;
+        let script2 = buildWindowsEventBridgeScript(process.pid, options), encoded = Buffer.from(script2, "utf16le").toString("base64"), stderrTail = "";
+        try {
+          child = spawnImpl(
+            "powershell.exe",
+            [
+              "-NoProfile",
+              "-NonInteractive",
+              "-WindowStyle",
+              "Hidden",
+              "-ExecutionPolicy",
+              "Bypass",
+              "-EncodedCommand",
+              encoded
+            ],
+            {
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: !0
+            }
+          );
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err), active = !1, onStatusChange({ active: !1, regWatch: !1, error: lastError }), logger("WARN", "Failed to start Windows OS network event bridge; using fallback watchdog", {
+            error: lastError
+          }), scheduleRestart();
+          return;
+        }
+        let thisChild = child;
+        thisChild.stderr && thisChild.stderr.on("data", (chunk) => {
+          stderrTail = `${stderrTail}${String(chunk)}`.slice(-1e3);
+        }), thisChild.stdout && (rl = readline2.createInterface({ input: thisChild.stdout, crlfDelay: 1 / 0 }), rl.on("line", (line) => {
+          if (stopped || child !== thisChild) return;
+          let ev = parseWindowsBridgeEventLine(line);
+          if (ev) {
+            lastEvent = { type: ev.type, at: new Date(ev.ts).toISOString() }, ev.type === "ready" && (active = !0, regWatch = ev.regWatch, restartAttempts = 0, lastError = null, onStatusChange({ active: !0, regWatch, error: null }), logger("INFO", "Windows OS network/proxy/power event bridge active", {
+              regWatch,
+              proxyUrl: ev.proxy.proxyUrl || "(direct)"
+            }));
+            try {
+              onEvent(ev);
+            } catch (err) {
+              logger("WARN", "Windows OS event handler error", {
+                error: err instanceof Error ? err.message : String(err)
+              });
+            }
+          }
+        })), thisChild.on("error", (err) => {
+          child === thisChild && (lastError = err instanceof Error ? err.message : String(err), active = !1, regWatch = !1, onStatusChange({ active: !1, regWatch: !1, error: lastError }), logger("WARN", "Windows OS event bridge process error", { error: lastError }));
+        }), thisChild.on("exit", (code, signal) => {
+          if (child !== thisChild) return;
+          if (child = null, rl) {
+            try {
+              rl.close();
+            } catch {
+            }
+            rl = null;
+          }
+          let wasActive = active;
+          active = !1, regWatch = !1, stopped || (lastError = stderrTail.trim() || `exited (code=${code}, signal=${signal})`, onStatusChange({ active: !1, regWatch: !1, error: lastError }), logger("WARN", "Windows OS event bridge exited; falling back and scheduling restart", {
+            wasActive,
+            code,
+            signal,
+            error: lastError.slice(0, 240)
+          }), scheduleRestart());
+        });
+      }
+      return {
+        start() {
+          stopped = !1, clearRestartTimer(), launch();
+        },
+        stop() {
+          if (stopped = !0, active = !1, regWatch = !1, clearRestartTimer(), rl) {
+            try {
+              rl.close();
+            } catch {
+            }
+            rl = null;
+          }
+          let current = child;
+          if (child = null, current) {
+            try {
+              current.stdin && !current.stdin.destroyed && current.stdin.end();
+            } catch {
+            }
+            let killTimer = setTimeout(() => {
+              try {
+                current.kill();
+              } catch {
+              }
+            }, 400);
+            typeof killTimer.unref == "function" && killTimer.unref();
+            try {
+              current.once("exit", () => clearTimeout(killTimer));
+            } catch {
+            }
+          }
+        },
+        isActive() {
+          return active;
+        },
+        getState() {
+          return {
+            active,
+            regWatch,
+            lastError,
+            lastEvent
+          };
+        }
+      };
+    }
     module2.exports = {
       WIN_INET_SETTINGS_KEY,
+      buildWindowsEventBridgeScript,
+      createWindowsNetworkEventWatcher,
       normalizeProxyUrl,
+      normalizeWindowsBridgeProxy,
+      parseWindowsBridgeEventLine,
       parseWindowsProxyServer,
       parseWindowsRegQueryOutput,
       readWindowsSystemProxy,
@@ -935,6 +1245,7 @@ var require_session_route = __commonJS({
         version: 2,
         generation: crypto.randomUUID(),
         mcpPid: process.pid,
+        mcpPpid: process.ppid || null,
         mcpStartTicks: myStat?.startTicks || "",
         ownerAgyPid: ownerAgy?.pid || null,
         ownerAgyStartTicks: ownerAgy?.startTicks || "",
@@ -976,6 +1287,68 @@ var require_session_route = __commonJS({
     }
     function getLsCredentialsPath(paths) {
       return paths.lsCredentialsPath || path.join(paths.sessionsDir, "ls-credentials.json");
+    }
+    function readLsCredentials(paths) {
+      let data = readJsonSafe(getLsCredentialsPath(paths));
+      return data && typeof data == "object" ? data : null;
+    }
+    function isStaleLsDeliveryError(errorMessage) {
+      let text = String(errorMessage || "");
+      return text ? /\bECONNREFUSED\b/i.test(text) || /connectex:.*actively refused/i.test(text) || /connection refused/i.test(text) || /dial tcp (?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(text) || /\b(?:401|403)\b/.test(text) || /unauthenticated|invalid csrf|csrf.*(?:invalid|mismatch|expired)/i.test(text) : !1;
+    }
+    function markLsCredentialsStale(paths, reason = "delivery_failed", options = {}) {
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths) || {}, failedAddress = String(options.lsAddress || "").trim(), observedLsPid = Number.isInteger(Number(options.lsPid)) && Number(options.lsPid) > 1 ? Number(options.lsPid) : existing.observedLsPid || null;
+      if (failedAddress && existing.lsAddress && existing.lsAddress !== failedAddress && existing.stale !== !0)
+        return { marked: !1, reason: "already_refreshed", currentAddress: existing.lsAddress };
+      if (existing.stale === !0 && existing.staleReason === reason && existing.observedLsPid === observedLsPid && (!failedAddress || existing.staleAddress === failedAddress))
+        return {
+          marked: !1,
+          reason: "already_stale",
+          staleAddress: existing.staleAddress || existing.lsAddress || failedAddress
+        };
+      let staleAddress = existing.lsAddress || existing.staleAddress || failedAddress || "", updated = {
+        ...existing,
+        stale: !0,
+        staleReason: String(reason || "delivery_failed"),
+        staleAt: (/* @__PURE__ */ new Date()).toISOString(),
+        staleAddress,
+        observedLsPid
+      };
+      return writeJsonAtomic(filePath, updated), { marked: !0, staleAddress, staleReason: updated.staleReason, observedLsPid };
+    }
+    function confirmLsCredentialsLive(paths, lsAddress, lsPid = null) {
+      let addr = String(lsAddress || "").trim();
+      if (!addr) return !1;
+      let filePath = getLsCredentialsPath(paths), existing = readLsCredentials(paths);
+      if (!existing || existing.lsAddress !== addr) return !1;
+      let normalizedPid = Number.isInteger(Number(lsPid)) && Number(lsPid) > 1 ? Number(lsPid) : null;
+      return existing.stale === !0 || normalizedPid !== null && existing.lsPid !== normalizedPid ? (writeJsonAtomic(filePath, {
+        ...existing,
+        stale: !1,
+        staleReason: null,
+        staleAt: null,
+        staleAddress: null,
+        lsPid: normalizedPid ?? existing.lsPid ?? null,
+        confirmedAt: (/* @__PURE__ */ new Date()).toISOString()
+      }), !0) : !1;
+    }
+    function reconcileLsParentProcess(paths, currentLsPid) {
+      let pid = Number(currentLsPid);
+      if (!Number.isInteger(pid) || pid <= 1)
+        return { changed: !1, reason: "no_parent_pid" };
+      let existing = readLsCredentials(paths);
+      if (!existing || !existing.lsAddress)
+        return { changed: !1, reason: "no_cached_credentials" };
+      let recordedPid = Number(existing.lsPid);
+      return Number.isInteger(recordedPid) && recordedPid > 1 && recordedPid !== pid ? (markLsCredentialsStale(paths, "ls_process_restarted", {
+        lsAddress: existing.lsAddress,
+        lsPid: pid
+      }), {
+        changed: !0,
+        previousLsPid: recordedPid,
+        currentLsPid: pid,
+        staleAddress: existing.lsAddress
+      }) : { changed: !1, previousLsPid: recordedPid || null, currentLsPid: pid };
     }
     function readPinnedSessionBinding(paths) {
       let data = readJsonSafe(getPinnedSessionPath(paths));
@@ -1035,21 +1408,21 @@ var require_session_route = __commonJS({
       ).trim();
       if (!UUID_RE.test(conversationId))
         return { recorded: !1, reason: "missing_conversation_id" };
-      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), prior = null;
+      let ownerAgy = findAncestorAgyProcess(process.ppid, procRoot), envHasFreshLs = !!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN), cachedLs = readLsCredentials(paths), cachedLsIsStale = !envHasFreshLs && cachedLs?.stale === !0, prior = null;
       if (ownerAgy?.pid) {
         let existing = readJsonSafe(path.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`));
         existing && (!ownerAgy.startTicks || !existing.agyStartTicks || existing.agyStartTicks === ownerAgy.startTicks) && (prior = existing);
       } else
-        prior = readJsonSafe(getLsCredentialsPath(paths));
+        prior = cachedLsIsStale ? null : cachedLs;
       let record = {
         conversationId,
         agyPid: ownerAgy?.pid || null,
         agyStartTicks: ownerAgy?.startTicks || "",
-        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || "",
-        lsAddress: env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
-        csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
-        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || "",
-        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || "",
+        agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prior?.agentapiExe || cachedLs?.agentapiExe || "",
+        lsAddress: envHasFreshLs ? env.ANTIGRAVITY_LS_ADDRESS : cachedLsIsStale ? "" : env.ANTIGRAVITY_LS_ADDRESS || prior?.lsAddress || "",
+        csrfToken: envHasFreshLs ? env.ANTIGRAVITY_CSRF_TOKEN : cachedLsIsStale ? "" : env.ANTIGRAVITY_CSRF_TOKEN || prior?.csrfToken || "",
+        projectId: env.ANTIGRAVITY_PROJECT_ID || prior?.projectId || cachedLs?.projectId || "",
+        appDataDir: env.ANTIGRAVITY_APP_DATA_DIR || prior?.appDataDir || cachedLs?.appDataDir || "",
         cwd: hookPayload?.cwd || process.cwd(),
         hookEventName: hookPayload?.hookEventName || "",
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -1068,14 +1441,41 @@ var require_session_route = __commonJS({
         }
       } catch {
       }
-      return ownerAgy?.pid && writeJsonAtomic(path.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), record), record.lsAddress && record.csrfToken && writeJsonAtomic(getLsCredentialsPath(paths), {
+      if (ownerAgy?.pid && writeJsonAtomic(path.join(paths.sessionsDir, `agy-${ownerAgy.pid}.json`), record), envHasFreshLs) {
+        let liveLsPid = null;
+        if (!ownerAgy?.pid) {
+          let lock = readJsonSafe(paths.receiverLockPath);
+          lock?.mcpPid && lock?.mcpPpid && isProcessAliveWithTicks(lock.mcpPid, lock.mcpStartTicks || "", procRoot) ? liveLsPid = Number(lock.mcpPpid) || null : cachedLs?.observedLsPid && (liveLsPid = Number(cachedLs.observedLsPid) || null);
+        }
+        writeJsonAtomic(getLsCredentialsPath(paths), {
+          lsAddress: record.lsAddress,
+          csrfToken: record.csrfToken,
+          projectId: record.projectId,
+          appDataDir: record.appDataDir,
+          agentapiExe: record.agentapiExe,
+          lsPid: liveLsPid,
+          stale: !1,
+          staleReason: null,
+          staleAt: null,
+          staleAddress: null,
+          updatedAt: record.updatedAt
+        });
+      } else record.lsAddress && record.csrfToken && !cachedLsIsStale && !cachedLs?.lsAddress && writeJsonAtomic(getLsCredentialsPath(paths), {
         lsAddress: record.lsAddress,
         csrfToken: record.csrfToken,
         projectId: record.projectId,
         appDataDir: record.appDataDir,
         agentapiExe: record.agentapiExe,
+        stale: !1,
         updatedAt: record.updatedAt
-      }), writeJsonAtomic(path.join(paths.sessionsDir, "latest.json"), record), { recorded: !0, record };
+      });
+      return writeJsonAtomic(path.join(paths.sessionsDir, "latest.json"), record), {
+        recorded: !0,
+        record,
+        lsCredentialsStale: cachedLsIsStale,
+        staleReason: cachedLsIsStale ? cachedLs?.staleReason || "ls_credentials_stale" : null,
+        staleAddress: cachedLsIsStale ? cachedLs?.staleAddress || cachedLs?.lsAddress || "" : null
+      };
     }
     function parseWindowsBatchWrapper(batPath) {
       if (!batPath || !fs.existsSync(batPath)) return null;
@@ -1167,11 +1567,21 @@ var require_session_route = __commonJS({
           };
         envConvId ? (bindingMode = "env", conversationId = envConvId, conversationSource = "env") : hookRecord?.conversationId && (bindingMode = "session_hook_latest", conversationId = hookRecord.conversationId, conversationSource = "session_hook");
       }
-      let lsAddress = env.ANTIGRAVITY_LS_ADDRESS || lsCreds?.lsAddress || hookRecord?.lsAddress || "", csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || lsCreds?.csrfToken || hookRecord?.csrfToken || "", projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
+      let lsCredsStale = !!!(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN) && lsCreds?.stale === !0, lsAddress = env.ANTIGRAVITY_LS_ADDRESS || (lsCredsStale ? "" : lsCreds?.lsAddress || hookRecord?.lsAddress || ""), csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || (lsCredsStale ? "" : lsCreds?.csrfToken || hookRecord?.csrfToken || ""), projectId = env.ANTIGRAVITY_PROJECT_ID || lsCreds?.projectId || hookRecord?.projectId || "", appDataDir = env.ANTIGRAVITY_APP_DATA_DIR || lsCreds?.appDataDir || hookRecord?.appDataDir || "", exeOverride = env.ANTIGRAVITY_AGENTAPI_EXE || lsCreds?.agentapiExe || hookRecord?.agentapiExe || "", agentapiSpec = resolveDefaultAgentapiBin({
         ...env,
         ...exeOverride ? { ANTIGRAVITY_AGENTAPI_EXE: exeOverride } : {}
       });
-      return conversationId ? !lsAddress || !csrfToken ? {
+      return conversationId ? lsCredsStale ? {
+        ready: !1,
+        reason: "ls_credentials_stale",
+        staleReason: lsCreds?.staleReason || "ls_credentials_stale",
+        staleAddress: lsCreds?.staleAddress || lsCreds?.lsAddress || null,
+        staleAt: lsCreds?.staleAt || null,
+        bindingMode,
+        pinnedConversationId: pinned?.conversationId || null,
+        conversationId,
+        ownerAgyPid: ownerAgy?.pid || null
+      } : !lsAddress || !csrfToken ? {
         ready: !1,
         reason: "waiting_for_ls_credentials",
         bindingMode,
@@ -1239,15 +1649,20 @@ var require_session_route = __commonJS({
     }
     module2.exports = {
       acquireReceiverLock,
+      confirmLsCredentialsLive,
       deliverToAgySession,
       discoverConversationFromProcFd,
       findAncestorAgyProcess,
       isCurrentReceiverLock,
       isProcessAliveWithTicks,
+      isStaleLsDeliveryError,
+      markLsCredentialsStale,
       parseWindowsBatchWrapper,
       pinSessionBinding,
+      readLsCredentials,
       readPinnedSessionBinding,
       readProcStat,
+      reconcileLsParentProcess,
       recordHookSessionBind,
       releaseReceiverLock,
       resolveDefaultAgentapiBin,
@@ -92730,7 +93145,7 @@ var require_discord_gateway = __commonJS({
       isOutboundTargetAllowed,
       loadAccessState,
       lookupGuildPolicy
-    } = require_access(), { loadConfig: loadConfig2 } = require_config(), { resolveEffectiveProxy } = require_network_env(), {
+    } = require_access(), { loadConfig: loadConfig2 } = require_config(), { createWindowsNetworkEventWatcher, resolveEffectiveProxy } = require_network_env(), {
       checkReplyReceipt,
       enqueueInbound,
       formatDiscordEnvelope,
@@ -92744,10 +93159,14 @@ var require_discord_gateway = __commonJS({
       writeFileAtomicDurable
     } = require_queue(), {
       acquireReceiverLock,
+      confirmLsCredentialsLive,
       deliverToAgySession,
       findAncestorAgyProcess,
       isCurrentReceiverLock,
+      isStaleLsDeliveryError,
+      markLsCredentialsStale,
       pinSessionBinding,
+      reconcileLsParentProcess,
       releaseReceiverLock,
       resolveSessionRoute,
       unpinSessionBinding
@@ -93049,7 +93468,7 @@ var require_discord_gateway = __commonJS({
       };
     }
     function createDiscordService2({ initialConfig, logger, deps = {} }) {
-      let config = initialConfig || loadConfig2(), ownerAgy = deps.ownerAgy !== void 0 ? deps.ownerAgy : findAncestorAgyProcess(), dmChannelUsers = /* @__PURE__ */ new Map(), recentSentIds = /* @__PURE__ */ new Set(), client = null, httpDispatcher = null, myLockRecord = null, gatewayState = {
+      let config = initialConfig || loadConfig2(), ownerAgy = deps.ownerAgy !== void 0 ? deps.ownerAgy : findAncestorAgyProcess(), currentLsPid = deps.currentLsPid !== void 0 ? deps.currentLsPid : !ownerAgy?.pid && process.ppid > 1 ? process.ppid : null, dmChannelUsers = /* @__PURE__ */ new Map(), recentSentIds = /* @__PURE__ */ new Set(), lastStaleNoticeAt = /* @__PURE__ */ new Map(), client = null, httpDispatcher = null, myLockRecord = null, winEventWatcher = null, gatewayState = {
         started: !1,
         connected: !1,
         reason: "initializing",
@@ -93064,6 +93483,10 @@ var require_discord_gateway = __commonJS({
         activeProxyUrl: config.proxyUrl || "",
         activeProxySource: config.proxyUrl ? "static_env" : "uninitialized",
         dynamicProxy: config.proxyMode === "system",
+        watchMode: config.proxyMode === "system" ? "poll_fallback" : "static",
+        eventBridgeActive: !1,
+        eventBridgeRegWatch: !1,
+        lastOsEvent: null,
         reconnectCount: 0,
         lastReconnectReason: null,
         lastReconnectAt: null
@@ -93091,9 +93514,13 @@ var require_discord_gateway = __commonJS({
             sessionRoute: {
               ready: route.ready,
               reason: route.reason || null,
+              staleReason: route.staleReason || null,
+              staleAddress: route.staleAddress || null,
+              staleAt: route.staleAt || null,
               conversationId: route.conversationId || null,
               conversationSource: route.conversationSource || null
             },
+            network: networkState,
             queue
           };
           writeFileAtomicDurable(
@@ -93105,6 +93532,32 @@ var require_discord_gateway = __commonJS({
         } catch {
         }
       }
+      async function maybeSendStaleLsNotice(item, staleReason) {
+        if (!item || item.authorIsBot || !client || !gatewayState.connected) return !1;
+        let cooldownMs = Number.isFinite(config.staleNoticeCooldownMs) ? config.staleNoticeCooldownMs : 600 * 1e3;
+        if (cooldownMs <= 0) return !1;
+        let channelId = String(item.channelId || "").trim();
+        if (!channelId) return !1;
+        let now = nowFn(), prev = lastStaleNoticeAt.get(channelId) || 0;
+        if (prev > 0 && now - prev < cooldownMs) return !1;
+        lastStaleNoticeAt.set(channelId, now);
+        try {
+          let ch = await client.channels.fetch(channelId);
+          if (!ch || typeof ch.send != "function") return !1;
+          let reasonTag = staleReason ? ` (${staleReason})` : "", sent = await ch.send(
+            `\u23F3 Your message is safely queued, but the local Antigravity Language Server restarted and its callback port/token expired${reasonTag}. Send any message or trigger one turn in your Antigravity window to auto-refresh credentials and flush queued Discord messages immediately.`
+          );
+          return noteSent(sent?.id), logger("INFO", "Sent debounced stale-LS notice to Discord channel", {
+            channelId,
+            staleReason: staleReason || null
+          }), !0;
+        } catch (err) {
+          return logger("WARN", "Failed to send stale-LS notice to Discord channel", {
+            channelId,
+            error: err instanceof Error ? err.message : String(err)
+          }), !1;
+        }
+      }
       async function drainPendingQueue() {
         if (!(draining || shuttingDown || !verifyStillReceiver())) {
           draining = !0;
@@ -93113,26 +93566,40 @@ var require_discord_gateway = __commonJS({
             if (items.length === 0) return;
             let route = (deps.resolveSessionRoute || resolveSessionRoute)(config, ownerAgy);
             if (!route.ready) {
-              gatewayState.lastDrainError = route.reason || "route_not_ready";
+              let nextErr = route.reason || "route_not_ready", changed = gatewayState.lastDrainError !== nextErr;
+              gatewayState.lastDrainError = nextErr, route.reason === "ls_credentials_stale" && await maybeSendStaleLsNotice(items[0], route.staleReason), changed && writeHealthSnapshot();
               return;
             }
-            let deliverFn = deps.deliverToAgySession || deliverToAgySession;
+            let deliverFn = deps.deliverToAgySession || deliverToAgySession, isStaleErrFn = deps.isStaleLsDeliveryError || isStaleLsDeliveryError, markStaleFn = deps.markLsCredentialsStale || markLsCredentialsStale, confirmLiveFn = deps.confirmLsCredentialsLive || confirmLsCredentialsLive;
             for (let item of items) {
               if (shuttingDown || !verifyStillReceiver()) break;
               let where = item.channelName ? `#${item.channelName}` : item.channelId, title = `Discord: ${item.authorName || item.authorId} (${where})`, envelope = formatDiscordEnvelope(item);
               try {
-                await deliverFn(route, title, envelope), markDelivered(config.paths, item.channelId, item.messageId, route.conversationId), gatewayState.lastDrainError = null, gatewayState.lastDeliveredAt = (/* @__PURE__ */ new Date()).toISOString(), logger("INFO", "Delivered Discord message to AGY session", {
+                await deliverFn(route, title, envelope), markDelivered(config.paths, item.channelId, item.messageId, route.conversationId), confirmLiveFn(config.paths, route.lsAddress, currentLsPid), lastStaleNoticeAt.clear(), gatewayState.lastDrainError = null, gatewayState.lastDeliveredAt = (/* @__PURE__ */ new Date()).toISOString(), logger("INFO", "Delivered Discord message to AGY session", {
                   channelId: item.channelId,
                   messageId: item.messageId,
                   conversationId: route.conversationId
                 });
               } catch (err) {
                 let msg = err instanceof Error ? err.message : String(err);
-                gatewayState.lastDrainError = msg, markDeliveryAttemptError(config.paths, item.channelId, item.messageId, msg), logger("WARN", "Deferred Discord message delivery; will retry", {
-                  channelId: item.channelId,
-                  messageId: item.messageId,
-                  error: msg
-                });
+                if (gatewayState.lastDrainError = msg, markDeliveryAttemptError(config.paths, item.channelId, item.messageId, msg), isStaleErrFn(msg)) {
+                  let staleRes = markStaleFn(config.paths, "delivery_connection_refused", {
+                    lsAddress: route.lsAddress,
+                    lsPid: currentLsPid
+                  });
+                  logger("WARN", "Marked cached LS credentials stale after delivery failure", {
+                    channelId: item.channelId,
+                    messageId: item.messageId,
+                    lsAddress: route.lsAddress || null,
+                    marked: staleRes?.marked,
+                    error: msg
+                  }), await maybeSendStaleLsNotice(item, "delivery_connection_refused");
+                } else
+                  logger("WARN", "Deferred Discord message delivery; will retry", {
+                    channelId: item.channelId,
+                    messageId: item.messageId,
+                    error: msg
+                  });
                 break;
               }
             }
@@ -93257,7 +93724,7 @@ var require_discord_gateway = __commonJS({
               instance: config.paths.instance
             }), myLockRecord = lock.holder, gatewayState.receiverOwned = !0, gatewayState.receiverHolder = lock.holder;
           }
-          let resolvedProxy = await (deps.resolveEffectiveProxy || resolveEffectiveProxy)(config, deps), effectiveProxyUrl = resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== void 0 ? resolvedProxy.proxyUrl : networkState.activeProxyUrl || config.proxyUrl || "";
+          let resolveProxyFn = deps.resolveEffectiveProxy || resolveEffectiveProxy, resolvedProxy = connectOpts.resolvedProxyOverride || await resolveProxyFn(config, deps), effectiveProxyUrl = resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== void 0 ? resolvedProxy.proxyUrl : networkState.activeProxyUrl || config.proxyUrl || "";
           networkState = {
             ...networkState,
             proxyMode: resolvedProxy.mode || config.proxyMode || "static",
@@ -93323,6 +93790,63 @@ var require_discord_gateway = __commonJS({
           reconnectInFlight = !1;
         }
       }
+      async function handleWindowsOsEvent(ev) {
+        if (!ev || shuttingDown) return { action: "skipped" };
+        networkState.lastOsEvent = {
+          type: ev.type,
+          at: new Date(nowFn()).toISOString()
+        };
+        let fresh = typeof config.reload == "function" ? config.reload() : loadConfig2();
+        if (config = fresh, !fresh.tokenConfigured || fresh.loginDisabled)
+          return { action: "idle" };
+        let proxyOverride = fresh.proxyMode === "system" && ev.proxy ? {
+          mode: "system",
+          proxyUrl: ev.proxy.proxyUrl || "",
+          source: ev.proxy.source || (ev.proxy.proxyUrl ? "windows_system_proxy" : "windows_system_direct"),
+          dynamic: !0,
+          rawProxyServer: ev.proxy.rawProxyServer || "",
+          autoConfigUrl: ev.proxy.autoConfigUrl || "",
+          error: null
+        } : null;
+        if (ev.type === "power_resume")
+          return consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Received Windows OS power resume event; hot-reconnecting Discord gateway", {
+            nextProxy: proxyOverride ? proxyOverride.proxyUrl || "(direct)" : networkState.activeProxyUrl || "(direct)"
+          }), await tryConnectGateway({
+            forceReconnect: !0,
+            reason: "win_event_power_resume",
+            ...proxyOverride ? { resolvedProxyOverride: proxyOverride } : {}
+          }), { action: "reconnected", reason: "win_event_power_resume" };
+        let proxyChanged = !!proxyOverride && proxyOverride.proxyUrl !== networkState.activeProxyUrl;
+        return ev.type === "ready" ? proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0) ? (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Windows OS event bridge reported updated system proxy on ready; hot-reconnecting", {
+          from: networkState.activeProxyUrl || "(direct)",
+          to: proxyOverride.proxyUrl || "(direct)"
+        }), await tryConnectGateway({
+          forceReconnect: !0,
+          reason: "win_event_ready_proxy_sync",
+          resolvedProxyOverride: proxyOverride
+        }), { action: "reconnected", reason: "win_event_ready_proxy_sync", proxyUrl: proxyOverride.proxyUrl }) : (writeHealthSnapshot(), { action: "ready" }) : ev.type === "proxy_changed" ? proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0) ? (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Received Windows OS proxy change event; hot-reconnecting Discord gateway", {
+          from: networkState.activeProxyUrl || "(direct)",
+          to: proxyOverride.proxyUrl || "(direct)",
+          source: proxyOverride.source
+        }), await tryConnectGateway({
+          forceReconnect: !0,
+          reason: "win_event_proxy_changed",
+          resolvedProxyOverride: proxyOverride
+        }), { action: "reconnected", reason: "win_event_proxy_changed", proxyUrl: proxyOverride.proxyUrl }) : { action: "noop" } : ev.type === "network_changed" ? proxyChanged && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0) ? (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Received Windows OS network change event with proxy update; hot-reconnecting", {
+          from: networkState.activeProxyUrl || "(direct)",
+          to: proxyOverride.proxyUrl || "(direct)"
+        }), await tryConnectGateway({
+          forceReconnect: !0,
+          reason: "win_event_network_proxy_changed",
+          resolvedProxyOverride: proxyOverride
+        }), { action: "reconnected", reason: "win_event_network_proxy_changed", proxyUrl: proxyOverride.proxyUrl }) : gatewayState.connected ? { action: "noop" } : (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Received Windows OS network change event while disconnected; reconnecting", {
+          started: gatewayState.started
+        }), await tryConnectGateway({
+          forceReconnect: gatewayState.started,
+          reason: "win_event_network_changed",
+          ...proxyOverride ? { resolvedProxyOverride: proxyOverride } : {}
+        }), { action: "reconnected", reason: "win_event_network_changed" }) : { action: "noop" };
+      }
       async function checkNetworkAndHealth() {
         if (shuttingDown || reconnectInFlight) return { action: "skipped" };
         let now = nowFn(), elapsed = now - lastWatchdogTickAt;
@@ -93330,20 +93854,53 @@ var require_discord_gateway = __commonJS({
         let sleepThreshold = Math.max(1e4, Number(config.sleepJumpThresholdMs) || 3e4), sleepJumpMs = elapsed > sleepThreshold ? elapsed : 0, fresh = typeof config.reload == "function" ? config.reload() : loadConfig2();
         if (config = fresh, !fresh.tokenConfigured || fresh.loginDisabled)
           return { action: "idle" };
-        let resolvedProxy = await (deps.resolveEffectiveProxy || resolveEffectiveProxy)(fresh, deps);
-        return sleepJumpMs > 0 ? (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Detected system sleep/hibernate resume; reconnecting Discord gateway", {
-          gapMs: sleepJumpMs,
-          nextProxy: resolvedProxy.proxyUrl || "(direct)"
-        }), await tryConnectGateway({ forceReconnect: !0, reason: "system_sleep_resume" }), { action: "reconnected", reason: "system_sleep_resume", gapMs: sleepJumpMs }) : !resolvedProxy.error && resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== void 0 && resolvedProxy.proxyUrl !== networkState.activeProxyUrl && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0) ? (consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Detected proxy change; hot-reconnecting Discord gateway", {
-          from: networkState.activeProxyUrl || "(direct)",
-          to: resolvedProxy.proxyUrl || "(direct)",
-          source: resolvedProxy.source
-        }), await tryConnectGateway({ forceReconnect: !0, reason: "proxy_changed" }), { action: "reconnected", reason: "proxy_changed", proxyUrl: resolvedProxy.proxyUrl }) : gatewayState.started && !gatewayState.connected && disconnectedSince && now - disconnectedSince >= 45e3 ? (logger("WARN", "Discord gateway disconnected too long; forcing clean reconnect", {
+        let eventBridgeLive = !!(winEventWatcher && winEventWatcher.isActive());
+        if (sleepJumpMs > 0)
+          return consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Detected system sleep/hibernate resume; reconnecting Discord gateway", {
+            gapMs: sleepJumpMs,
+            eventBridgeLive
+          }), await tryConnectGateway({ forceReconnect: !0, reason: "system_sleep_resume" }), { action: "reconnected", reason: "system_sleep_resume", gapMs: sleepJumpMs };
+        if (!eventBridgeLive) {
+          let resolvedProxy = await (deps.resolveEffectiveProxy || resolveEffectiveProxy)(fresh, deps);
+          if (!resolvedProxy.error && resolvedProxy.proxyUrl !== null && resolvedProxy.proxyUrl !== void 0 && resolvedProxy.proxyUrl !== networkState.activeProxyUrl && (gatewayState.started || gatewayState.connected || consecutiveLoginFailures > 0))
+            return consecutiveLoginFailures = 0, nextRetryAfter = 0, logger("INFO", "Detected proxy change; hot-reconnecting Discord gateway", {
+              from: networkState.activeProxyUrl || "(direct)",
+              to: resolvedProxy.proxyUrl || "(direct)",
+              source: resolvedProxy.source
+            }), await tryConnectGateway({
+              forceReconnect: !0,
+              reason: "proxy_changed",
+              resolvedProxyOverride: resolvedProxy
+            }), { action: "reconnected", reason: "proxy_changed", proxyUrl: resolvedProxy.proxyUrl };
+        }
+        return gatewayState.started && !gatewayState.connected && disconnectedSince && now - disconnectedSince >= 45e3 ? (logger("WARN", "Discord gateway disconnected too long; forcing clean reconnect", {
           disconnectedMs: now - disconnectedSince
         }), await tryConnectGateway({ forceReconnect: !0, reason: "disconnect_watchdog" }), { action: "reconnected", reason: "disconnect_watchdog" }) : !gatewayState.started && now >= nextRetryAfter ? (await tryConnectGateway({ forceReconnect: !1, reason: "retry" }), { action: "retried" }) : { action: "noop" };
       }
       async function start() {
-        lastWatchdogTickAt = nowFn(), await tryConnectGateway({ forceReconnect: !1, reason: "startup" }), drainTimer = setInterval(() => {
+        if (lastWatchdogTickAt = nowFn(), !ownerAgy?.pid && currentLsPid) {
+          let recon = (deps.reconcileLsParentProcess || reconcileLsParentProcess)(
+            config.paths,
+            currentLsPid
+          );
+          recon?.changed && logger(
+            "WARN",
+            "Detected Antigravity Language Server restart via parent PID change; marked cached LS credentials stale",
+            recon
+          );
+        }
+        await tryConnectGateway({ forceReconnect: !1, reason: "startup" });
+        let watcherFactory = deps.createWindowsNetworkEventWatcher || createWindowsNetworkEventWatcher;
+        config.winEventBridge !== !1 && !config.loginDisabled && typeof watcherFactory == "function" && (winEventWatcher = watcherFactory({
+          logger,
+          deps,
+          onStatusChange: (st) => {
+            networkState.eventBridgeActive = !!st?.active, networkState.eventBridgeRegWatch = !!st?.regWatch, networkState.watchMode = st?.active ? "win32_kernel_events" : config.proxyMode === "system" ? "poll_fallback" : "static", writeHealthSnapshot();
+          },
+          onEvent: (ev) => {
+            handleWindowsOsEvent(ev);
+          }
+        }), winEventWatcher && winEventWatcher.start()), drainTimer = setInterval(() => {
           drainPendingQueue();
         }, Math.max(250, config.drainIntervalMs)), typeof drainTimer.unref == "function" && drainTimer.unref(), envWatchTimer = setInterval(() => {
           if (!gatewayState.started && !shuttingDown && nowFn() >= nextRetryAfter) {
@@ -93358,7 +93915,17 @@ var require_discord_gateway = __commonJS({
         }, 4e3), typeof approvalTimer.unref == "function" && approvalTimer.unref();
       }
       async function shutdown() {
-        shuttingDown || (shuttingDown = !0, drainTimer && clearInterval(drainTimer), envWatchTimer && clearInterval(envWatchTimer), networkWatchTimer && clearInterval(networkWatchTimer), approvalTimer && clearInterval(approvalTimer), releaseReceiverLock(config.paths, myLockRecord), myLockRecord = null, gatewayState.receiverOwned = !1, await teardownClientOnly());
+        if (!shuttingDown) {
+          if (shuttingDown = !0, drainTimer && clearInterval(drainTimer), envWatchTimer && clearInterval(envWatchTimer), networkWatchTimer && clearInterval(networkWatchTimer), approvalTimer && clearInterval(approvalTimer), winEventWatcher) {
+            let w = winEventWatcher;
+            winEventWatcher = null;
+            try {
+              w.stop();
+            } catch {
+            }
+          }
+          releaseReceiverLock(config.paths, myLockRecord), myLockRecord = null, gatewayState.receiverOwned = !1, await teardownClientOnly();
+        }
       }
       function requireConnectedClient() {
         if (!client || !gatewayState.connected)
@@ -93690,6 +94257,9 @@ ${out.join(`
           sessionRoute: {
             ready: route.ready,
             reason: route.reason || null,
+            staleReason: route.staleReason || null,
+            staleAddress: route.staleAddress || null,
+            staleAt: route.staleAt || null,
             bindingMode: route.bindingMode || null,
             pinnedConversationId: route.pinnedConversationId || null,
             conversationId: route.conversationId || null,
@@ -93717,6 +94287,7 @@ ${out.join(`
         fetchMessages,
         getStatus,
         handleInboundMessage,
+        handleWindowsOsEvent,
         reactToMessage,
         sendReply,
         shutdown,
